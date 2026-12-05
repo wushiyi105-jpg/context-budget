@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "有限上下文装配"
 requires-python = ">=3.10"
 dependencies = []
+authors = [{name = "大钊"}]
 
 [project.scripts]
 context-budget = "app.cli:main"
