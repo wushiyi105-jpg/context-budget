@@ -7,7 +7,7 @@ from typing import Any
 
 TITLE = "Context Budget"
 TAGLINE = "在明确 token 预算内挑选上下文，并留下为什么选它、为什么舍弃它的依据。"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 KIND = "context_pack"
 
 STATUS_LABEL = {

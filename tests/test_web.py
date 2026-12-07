@@ -59,6 +59,7 @@ def test_health_landing_and_help(live):
     assert b'"schema_version": 3' in body
     status, _, body = request(port, "GET", "/")
     assert status == 200 and b"Context Budget" in body
+    assert b"Context Budget 0.2.1" in body
     status, _, body = request(port, "GET", "/help")
     assert status == 200 and "键盘".encode() in body
 
