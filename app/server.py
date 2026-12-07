@@ -1,147 +1,310 @@
-import argparse
-import html
+from __future__ import annotations
+
 import json
-import re
+import os
+import urllib.parse
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from pathlib import Path
+from typing import Any
 
-from . import domain
-from .store import Store
+from app import __version__, ai, domain, migrations, ui
+from app.store import Store
 
-STORE = None
-
-
-def esc(value):
-    return html.escape(str(value), quote=True)
+STORE: Store | None = None
+MAX_BODY = 1_048_576
 
 
-def render_field(field):
-    name = esc(field["name"])
-    label = esc(field["label"])
-    required = " required" if field.get("required") else ""
-    placeholder = esc(field.get("placeholder", ""))
-    if field.get("type") == "textarea":
-        control = f'<textarea name="{name}" rows="5" placeholder="{placeholder}"{required}></textarea>'
-    elif field.get("type") == "select":
-        opts = "".join(f'<option value="{esc(o)}">{esc(o)}</option>' for o in field.get("options", []))
-        control = f'<select name="{name}"{required}>{opts}</select>'
-    else:
-        control = f'<input name="{name}" type="{esc(field.get("type", "text"))}" placeholder="{placeholder}"{required}>'
-    return f'<label>{label}{control}</label>'
+def _default_db() -> Path:
+    return Path(os.environ.get("CONTEXT_BUDGET_DB", "data/context-budget.db"))
 
 
-def layout(title, body):
-    return f'''<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(title)}</title>
-<style>
-body{{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;max-width:980px;margin:32px auto;padding:0 18px;color:#1f2937;background:#f8fafc}}
-h1{{font-size:28px;margin-bottom:4px}} .tag{{color:#64748b;margin-bottom:24px}}
-.card{{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:18px;margin:16px 0;box-shadow:0 4px 14px #0f172a0a}}
-label{{display:block;margin:10px 0;font-weight:600}} input,textarea,select{{display:block;width:100%;box-sizing:border-box;margin-top:6px;padding:10px;border:1px solid #cbd5e1;border-radius:8px;font:inherit}}
-button{{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:10px 16px;margin:8px 8px 0 0;cursor:pointer}}
-button.secondary{{background:#475569}} a{{color:#2563eb}} pre{{white-space:pre-wrap;word-break:break-word;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:10px;overflow:auto}}
-.status{{display:inline-block;padding:2px 8px;border-radius:999px;background:#dbeafe;color:#1d4ed8;font-size:12px}}
-</style></head><body><h1>{esc(domain.TITLE)}</h1><div class="tag">{esc(domain.TAGLINE)}</div>{body}</body></html>'''
+def get_store() -> Store:
+    global STORE
+    if STORE is None:
+        STORE = Store(_default_db())
+    return STORE
 
 
-def index_page():
-    fields = "".join(render_field(f) for f in domain.FIELDS)
-    records = STORE.list(domain.KIND)
-    items = "".join(
-        f'<li><a href="/record/{esc(r["id"])}">{esc(r["result"].get("summary", r["id"]))}</a> '
-        f'<span class="status">{esc(r["result"].get("status", "saved"))}</span></li>'
-        for r in records
-    ) or "<li>暂无记录</li>"
-    return layout(domain.TITLE, f'''
-<div class="card"><h2>新建</h2><form method="post" action="/create">{fields}<button type="submit">创建并保存</button></form></div>
-<div class="card"><h2>已保存记录</h2><ul>{items}</ul></div>''')
+def _form(raw: bytes) -> dict[str, str]:
+    if len(raw) > MAX_BODY:
+        raise ValueError("表单超过 1 MiB 上限")
+    parsed = urllib.parse.parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True)
+    return {key: values[-1] for key, values in parsed.items()}
 
 
-def record_page(record):
-    actions = "".join(
-        f'<form method="post" action="/record/{esc(record["id"])}/act">'
-        f'<input type="hidden" name="action" value="{esc(a["value"])}">'
-        f'<label>备注 / 输入<textarea name="note" rows="3"></textarea></label>'
-        f'<button type="submit">{esc(a["label"])}</button></form>'
-        for a in domain.ACTIONS
-    )
-    return layout(domain.TITLE, f'''
-<div class="card"><a href="/">← 返回</a><h2>记录 {esc(record["id"])}</h2>
-<p><span class="status">{esc(record["result"].get("status", "saved"))}</span></p>
-<h3>业务对象</h3><pre>{esc(json.dumps(record["payload"], ensure_ascii=False, indent=2))}</pre>
-<h3>当前结果</h3><pre>{esc(json.dumps(record["result"], ensure_ascii=False, indent=2))}</pre>
-<h3>操作</h3>{actions}</div>''')
+def _redirect(location: str) -> tuple[int, dict[str, str], bytes]:
+    return HTTPStatus.SEE_OTHER, {"Location": location}, b""
+
+
+def _html(status: int, text: str) -> tuple[int, dict[str, str], bytes]:
+    return status, {"Content-Type": "text/html; charset=utf-8"}, text.encode("utf-8")
+
+
+def _json(status: int, value: dict[str, Any]) -> tuple[int, dict[str, str], bytes]:
+    return status, {"Content-Type": "application/json; charset=utf-8"}, json.dumps(value, ensure_ascii=False).encode("utf-8")
+
+
+def _record_or_404(store: Store, rid: str) -> dict[str, Any]:
+    record = store.get(rid)
+    if not record or record.get("kind") != domain.KIND:
+        raise LookupError("上下文包不存在")
+    return record
+
+
+def export_payload(store: Store, record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "product": domain.TITLE,
+        "version": domain.VERSION,
+        "exported_record": {
+            "id": record["id"],
+            "version": record["version"],
+            "created_at": record["created_at"],
+            "updated_at": record["updated_at"],
+            "payload": record["payload"],
+            "result": record["result"],
+        },
+        "context": domain.pack_context(store.list(kind=domain.KIND, limit=500)),
+        "runs": [
+            {
+                "id": run["id"],
+                "capability": run["capability"],
+                "provider": run["provider"],
+                "model": run["model"],
+                "output": run["output"],
+                "created_at": run["created_at"],
+            }
+            for run in store.list_runs(record["id"], limit=200)
+        ],
+        "key_material_included": False,
+    }
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, code, body):
-        data = body.encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+    server_version = f"ContextBudget/{__version__}"
+    protocol_version = "HTTP/1.1"
 
-    def _read_form(self):
-        length = min(int(self.headers.get("Content-Length", "0")), 1_000_000)
-        raw = self.rfile.read(length).decode("utf-8")
-        return {k: v[-1] for k, v in parse_qs(raw, keep_blank_values=True).items()}
-
-    def do_GET(self):
-        path = urlparse(self.path).path
-        if path == "/":
-            return self._send(200, index_page())
-        if path == "/api/records":
-            data = json.dumps(STORE.list(domain.KIND), ensure_ascii=False).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            return self.wfile.write(data)
-        match = re.fullmatch(r"/record/([a-f0-9]+)", path)
-        if match:
-            record = STORE.get(match.group(1))
-            if record:
-                return self._send(200, record_page(record))
-        return self._send(404, layout("未找到", "<div class=card>记录不存在。</div>"))
-
-    def do_POST(self):
-        path = urlparse(self.path).path
-        form = self._read_form()
-        try:
-            if path == "/create":
-                result = domain.create(form, existing=STORE.list(domain.KIND))
-                STORE.save(domain.KIND, form, result)
-                return self._send(303, "")
-            match = re.fullmatch(r"/record/([a-f0-9]+)/act", path)
-            if match:
-                record = STORE.get(match.group(1))
-                if not record:
-                    raise ValueError("记录不存在")
-                action = form.get("action", "")
-                result = domain.act(record, action, form)
-                STORE.update_result(record["id"], result)
-                return self._send(303, "")
-        except ValueError as exc:
-            return self._send(400, layout(domain.TITLE, f'<div class="card"><p>输入无效：{esc(exc)}</p><a href="/">返回</a></div>'))
-        return self._send(404, layout("未找到", "<div class=card>路径不存在。</div>"))
-
-    def log_message(self, fmt, *args):
+    def log_message(self, fmt: str, *args: object) -> None:
         return
 
+    def _send(self, status: int, headers: dict[str, str], body: bytes) -> None:
+        self.send_response(status)
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'",
+        )
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
-def main(argv=None):
+    def do_HEAD(self) -> None:
+        self.do_GET()
+
+    def do_GET(self) -> None:
+        try:
+            status, headers, body = self.route_get()
+        except LookupError as exc:
+            status, headers, body = _html(404, ui.page_empty(str(exc)))
+        except Exception as exc:  # keep the server fail-visible without leaking internals
+            status, headers, body = _html(500, ui.page_empty(f"服务异常：{exc}"))
+        self._send(status, headers, body)
+
+    def do_POST(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length > MAX_BODY:
+                raise ValueError("请求体超过 1 MiB 上限")
+            raw = self.rfile.read(length)
+            status, headers, body = self.route_post(_form(raw))
+        except LookupError as exc:
+            status, headers, body = _html(404, ui.page_empty(str(exc)))
+        except Exception as exc:
+            status, headers, body = _html(500, ui.page_empty(f"服务异常：{exc}"))
+        self._send(status, headers, body)
+
+    def route_get(self) -> tuple[int, dict[str, str], bytes]:
+        store = get_store()
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        query = urllib.parse.parse_qs(parsed.query)
+        if path == "/":
+            return _html(200, ui.page_landing(domain.pack_context(store.list(kind=domain.KIND, limit=500))))
+        if path == "/api/health":
+            return _json(
+                200,
+                {
+                    "status": "ok",
+                    "product": domain.TITLE,
+                    "version": domain.VERSION,
+                    "schema_version": migrations.LATEST,
+                    "records": len(store.list(kind=domain.KIND, limit=500)),
+                },
+            )
+        if path == "/app":
+            records = store.list(kind=domain.KIND, limit=500)
+            return _html(
+                200,
+                ui.page_workbench(
+                    domain.pack_context(records),
+                    store.list_runs(limit=100),
+                    store.list_pending(status="pending"),
+                ),
+            )
+        if path == "/app/packs":
+            q = (query.get("q") or [""])[0].strip().lower()
+            records = store.list(kind=domain.KIND, limit=500)
+            if q:
+                records = [item for item in records if q in str(item["result"].get("query", "")).lower()]
+            return _html(200, ui.page_packs(records, q))
+        if path == "/app/packs/new":
+            return _html(200, ui.page_new())
+        if path == "/app/ai":
+            record_id = (query.get("record_id") or [None])[0]
+            return _html(200, ui.page_ai(store.list_runs(record_id=record_id, limit=200)))
+        if path == "/app/settings/ai":
+            settings = store.public_settings()
+            settings["remote_attempts_today"] = store.remote_attempts_today()
+            return _html(200, ui.page_settings(settings))
+        if path == "/help":
+            return _html(200, ui.page_help())
+        parts = path.strip("/").split("/")
+        if len(parts) == 3 and parts[:2] == ["app", "packs"]:
+            record = _record_or_404(store, parts[2])
+            return _html(
+                200,
+                ui.page_detail(
+                    record,
+                    store.list_runs(record["id"], limit=100),
+                    store.list_pending(record["id"], status="pending"),
+                    (query.get("message") or [""])[0],
+                ),
+            )
+        if len(parts) == 4 and parts[:2] == ["app", "packs"] and parts[3] == "export":
+            record = _record_or_404(store, parts[2])
+            data = json.dumps(export_payload(store, record), ensure_ascii=False, indent=2).encode("utf-8")
+            return (
+                200,
+                {
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Content-Disposition": f'attachment; filename="context-budget-{record["id"]}.json"',
+                },
+                data,
+            )
+        if len(parts) == 4 and parts[:2] == ["app", "ai"] and parts[2] == "runs":
+            run = store.get_run(parts[3])
+            if not run:
+                raise LookupError("AI 运行不存在")
+            return _html(200, ui.page_run(run))
+        if len(parts) == 4 and parts[:2] == ["app", "ai"] and parts[2] == "pending":
+            pending = store.get_pending(parts[3])
+            if not pending:
+                raise LookupError("确认单不存在")
+            record = _record_or_404(store, pending["record_id"])
+            return _html(200, ui.page_pending(pending, record))
+        raise LookupError("页面不存在")
+
+    def route_post(self, form: dict[str, str]) -> tuple[int, dict[str, str], bytes]:
+        store = get_store()
+        path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+        parts = path.strip("/").split("/")
+        if path == "/app/packs/create":
+            try:
+                result = domain.create(form)
+            except ValueError as exc:
+                return _html(400, ui.page_new(str(exc), form))
+            item = store.save(domain.KIND, {key: form.get(key, "") for key in ("query", "budget_tokens", "candidates")}, result)
+            return _redirect(f"/app/packs/{item['id']}")
+        if len(parts) == 4 and parts[:2] == ["app", "packs"] and parts[3] in {"act", "memo"}:
+            record = _record_or_404(store, parts[2])
+            try:
+                if parts[3] == "act":
+                    result = domain.act(record, form.get("action", "repack"), form)
+                    item = store.update_result(record["id"], result, record["version"])
+                    return _redirect(f"/app/packs/{item['id']}?message=" + urllib.parse.quote("已按新预算重装配"))
+                result = domain.save_memo(record, form)
+                item = store.update_result(record["id"], result, record["version"])
+                return _redirect(f"/app/packs/{item['id']}?message=" + urllib.parse.quote("备注已保存，记录版本已提升"))
+            except (ValueError, RuntimeError) as exc:
+                return _html(
+                    400,
+                    ui.page_detail(record, store.list_runs(record["id"]), store.list_pending(record["id"]), str(exc)),
+                )
+        if len(parts) == 5 and parts[:2] == ["app", "packs"] and parts[3] == "ai":
+            record = _record_or_404(store, parts[2])
+            try:
+                outcome = ai.preview(store, record, parts[4])
+            except (ValueError, RuntimeError) as exc:
+                return _html(
+                    400,
+                    ui.page_detail(record, store.list_runs(record["id"]), store.list_pending(record["id"]), str(exc)),
+                )
+            if outcome["mode"] == "local":
+                return _redirect(f"/app/ai/runs/{outcome['run']['id']}")
+            return _redirect(f"/app/ai/pending/{outcome['pending']['id']}")
+        if len(parts) == 5 and parts[:2] == ["app", "ai"] and parts[2] == "pending" and parts[4] == "confirm":
+            pending = store.get_pending(parts[3])
+            if not pending:
+                raise LookupError("确认单不存在")
+            record = _record_or_404(store, pending["record_id"])
+            try:
+                outcome = ai.confirm(store, parts[3], record["id"])
+            except (ValueError, RuntimeError) as exc:
+                pending = store.get_pending(parts[3]) or pending
+                return _html(409, ui.page_pending(pending, record, str(exc)))
+            if outcome["done"]:
+                return _redirect(f"/app/ai/runs/{outcome['run']['id']}")
+            return _redirect(f"/app/ai/pending/{outcome['pending']['id']}")
+        if len(parts) == 5 and parts[:2] == ["app", "ai"] and parts[2] == "pending" and parts[4] == "recover":
+            try:
+                nxt = store.recover_confirmation(parts[3])
+            except (ValueError, RuntimeError) as exc:
+                pending = store.get_pending(parts[3])
+                if not pending:
+                    raise LookupError("确认单不存在") from exc
+                record = _record_or_404(store, pending["record_id"])
+                return _html(409, ui.page_pending(pending, record, str(exc)))
+            if nxt:
+                return _redirect(f"/app/ai/pending/{nxt['id']}")
+            pending = store.get_pending(parts[3])
+            if not pending:
+                raise LookupError("确认单不存在")
+            return _redirect(f"/app/packs/{pending['record_id']}?message=" + urllib.parse.quote("该确认流程已完成"))
+        if len(parts) == 5 and parts[:2] == ["app", "ai"] and parts[2] == "pending" and parts[4] == "cancel":
+            pending = store.get_pending(parts[3])
+            if not pending:
+                raise LookupError("确认单不存在")
+            store.cancel_pending(parts[3])
+            return _redirect(f"/app/packs/{pending['record_id']}?message=" + urllib.parse.quote("已取消该确认单"))
+        if path == "/app/settings/ai":
+            try:
+                store.save_settings(form, api_key=form.get("api_key") or None)
+            except ValueError as exc:
+                settings = store.public_settings()
+                settings["remote_attempts_today"] = store.remote_attempts_today()
+                return _html(400, ui.page_settings(settings, error=str(exc)))
+            settings = store.public_settings()
+            settings["remote_attempts_today"] = store.remote_attempts_today()
+            return _html(200, ui.page_settings(settings, message="设置已保存；旧确认单已因配置代际变化失效"))
+        raise LookupError("页面不存在")
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+
+def serve(host: str = "127.0.0.1", port: int = 8765, db: Path | None = None) -> None:
     global STORE
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--db", default=None)
-    args = parser.parse_args(argv)
-    STORE = Store(args.db)
-    server = ThreadingHTTPServer(("0.0.0.0", args.port), Handler)
-    print(f"{domain.TITLE} running at http://127.0.0.1:{args.port}")
-    server.serve_forever()
-
-
-if __name__ == "__main__":
-    main()
+    STORE = Store(db or _default_db())
+    httpd = Server((host, port), Handler)
+    print(f"Context Budget {domain.VERSION} · http://{host}:{httpd.server_port}")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()

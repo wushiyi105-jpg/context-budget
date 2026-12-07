@@ -5,8 +5,22 @@ on:
   pull_request:
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Ruff
+        run: python -m ruff check app tests scripts
+
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -17,8 +31,69 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
-        run: python -m pip install -e .
-      - name: Unit tests
-        run: python -m unittest discover -s tests -v
+        run: python -m pip install -e ".[dev]"
+      - name: Unit and web tests
+        run: python -m pytest tests -q --junitxml=junit-${{ matrix.python-version }}.xml
       - name: Demo flow
         run: python -m app.cli demo
+      - name: Upload JUnit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.python-version }}
+          path: junit-${{ matrix.python-version }}.xml
+
+  wheel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build wheel
+        run: |
+          python -m pip install build
+          python -m build --wheel
+          python -c "import glob; from pathlib import Path; wheel=sorted(glob.glob('dist/*.whl'))[-1]; print(wheel, Path(wheel).stat().st_size)"
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel
+          path: dist/*.whl
+
+  ui-evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install -e ".[dev]"
+          python -m playwright install --with-deps chromium
+      - name: Capture UI evidence
+        run: python scripts/ui_evidence.py --out ui-evidence
+      - name: Verify evidence manifest
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          m = json.loads(Path("ui-evidence/manifest.json").read_text(encoding="utf-8"))
+          assert m["version"] == "0.2.0"
+          assert m["horizontal_overflow"] is False
+          assert m["real_model_sent"] is False
+          assert m["synthetic_model_calls"] > 0
+          assert m["key_leak"] is False
+          tools = [s["tool"] for s in m["observe_branches"]["excluded"]["tools"]]
+          assert tools == ["list_excluded", "candidate_detail", "budget_policy", "finish"], tools
+          assert len(m["files"]) >= 21
+          print("evidence ok", len(m["files"]), m["synthetic_model_calls"])
+          PY
+      - name: Upload UI evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-evidence
+          path: ui-evidence
