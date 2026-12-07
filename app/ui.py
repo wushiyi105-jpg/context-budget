@@ -98,7 +98,8 @@ footer{border-top:1px solid var(--line);padding:22px 0;color:var(--muted);font-s
 @media(max-width:950px){.hero{grid-template-columns:1fr}.g4,.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
 .split{grid-template-columns:1fr}.sticky{position:static}.g3{grid-template-columns:1fr 1fr}}
 @media(max-width:680px){.wrap{width:min(100% - 24px,1180px)}.g2,.g3,.g4,.kpis{grid-template-columns:1fr}
-h1{font-size:36px}nav{width:100%;gap:10px;margin-left:0}nav a{font-size:13px}th:nth-child(4),td:nth-child(4){display:none}}
+h1{font-size:36px}nav{width:100%;gap:10px;margin-left:0}nav a{font-size:13px}
+th,td{padding:9px 6px;font-size:13px}.cand-id{white-space:nowrap}.candidate-table th:nth-child(5),.candidate-table td:nth-child(5){display:none}}
 @media(max-width:380px){h1{font-size:32px}.card{padding:15px}.btn{padding:8px 11px}}
 """
 
@@ -237,13 +238,13 @@ def page_new(error: str = "", form: dict[str, str] | None = None) -> str:
 
 def _candidate_table(title: str, rows: list[dict[str, Any]], *, excluded: bool = False) -> str:
     body = "".join(
-        f'<tr><td class="mono">{e(item.get("id"))}</td><td>{e(item.get("text"))}</td><td>{e(item.get("priority"))}</td>'
+        f'<tr><td class="mono cand-id">{e(item.get("id"))}</td><td>{e(item.get("text"))}</td><td>{e(item.get("priority"))}</td>'
         f'<td>{e(item.get("tokens"))}</td><td>{e(item.get("density"))}</td>'
         f'<td>{e(item.get("reason", "入选")) if excluded else "入选"}</td></tr>'
         for item in rows
     ) or '<tr><td colspan="6" class="empty">无</td></tr>'
     return f"""<section class="card"><div class="section-head" style="margin-top:0"><h2>{e(title)}</h2><span class="chip">{len(rows)} 条</span></div>
-<div class="table-wrap"><table><thead><tr><th>ID</th><th>文本</th><th>优先级</th><th>tokens</th><th>密度</th><th>状态 / 原因</th></tr></thead><tbody>{body}</tbody></table></div></section>"""
+<div class="table-wrap"><table class="candidate-table"><thead><tr><th>ID</th><th>文本</th><th>优先级</th><th>tokens</th><th>密度</th><th>状态 / 原因</th></tr></thead><tbody>{body}</tbody></table></div></section>"""
 
 
 def page_detail(record: dict[str, Any], runs: list[dict[str, Any]], pendings: list[dict[str, Any]], message: str = "") -> str:
