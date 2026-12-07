@@ -367,3 +367,133 @@ def test_actual_synthetic_http_request_matches_preview(tmp_path):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def _inject_done_update_failure(path):
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TRIGGER fail_pending_done BEFORE UPDATE OF status ON ai_pending "
+        "WHEN NEW.status='done' BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END"
+    )
+    conn.commit()
+    conn.close()
+
+
+def _clear_done_update_failure(path):
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TRIGGER fail_pending_done")
+    conn.commit()
+    conn.close()
+
+
+def test_confirm_fault_after_run_insert_rolls_back_and_resume_does_not_resend(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    calls = {"n": 0}
+
+    def fake(**kwargs):
+        calls["n"] += 1
+        return ModelResult("风险可控", 2, 1, 3)
+
+    monkeypatch.setattr(ai.model, "complete", fake)
+    pending = ai.preview(store, record, "judge")["pending"]
+    _inject_done_update_failure(tmp_path / "app.db")
+    with pytest.raises(sqlite3.IntegrityError, match="injected finalize failure"):
+        ai.confirm(store, pending["id"], record["id"])
+    assert calls["n"] == 1
+    assert store.list_runs(record["id"]) == []
+    failed = store.get_pending(pending["id"])
+    assert failed["status"] == "running"
+    assert failed["run_id"] == ""
+
+    _clear_done_update_failure(tmp_path / "app.db")
+    run = store.finalize_pending(
+        failed["id"],
+        failed["claim_token"],
+        record["id"],
+        input_data={"request": failed["request_json"]},
+        output={"title": "judge 结果", "body": "风险可控"},
+        provider="byok",
+        model=failed["config_snapshot"]["model_name"],
+    )
+    assert calls["n"] == 1
+    assert len(store.list_runs(record["id"])) == 1
+    assert store.get_pending(pending["id"])["status"] == "done"
+    again = store.finalize_pending(
+        failed["id"],
+        failed["claim_token"],
+        record["id"],
+        input_data={"request": failed["request_json"]},
+        output={"title": "judge 结果", "body": "duplicate"},
+        provider="byok",
+        model=failed["config_snapshot"]["model_name"],
+    )
+    assert again["id"] == run["id"]
+    assert len(store.list_runs(record["id"])) == 1
+
+
+def test_observe_final_fault_rolls_back_and_resume_does_not_resend(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    calls = {"n": 0}
+
+    def fake(**kwargs):
+        calls["n"] += 1
+        prompt = json.loads(kwargs["messages"][1]["content"])
+        history = prompt["history"]
+        if not history:
+            content = {"action": "list_excluded", "args": {}, "reason": "先看舍弃"}
+        elif history[-1]["tool"] == "list_excluded":
+            item = history[-1]["result"]["excluded"][0]
+            content = {"action": "candidate_detail", "args": {"id": item["id"]}, "reason": "读取舍弃候选"}
+        elif history[-1]["tool"] == "candidate_detail":
+            content = {"action": "budget_policy", "args": {}, "reason": "核对预算规则"}
+        else:
+            content = {"action": "finish", "args": {}, "reason": "信息足够"}
+        return ModelResult(json.dumps(content, ensure_ascii=False), 2, 1, 3)
+
+    monkeypatch.setattr(ai.model, "complete", fake)
+    pending = ai.preview(store, record, "observe")["pending"]
+    for _ in range(3):
+        pending = ai.confirm(store, pending["id"], record["id"])["pending"]
+    _inject_done_update_failure(tmp_path / "app.db")
+    with pytest.raises(sqlite3.IntegrityError, match="injected finalize failure"):
+        ai.confirm(store, pending["id"], record["id"])
+    assert calls["n"] == 4
+    assert store.list_runs(record["id"]) == []
+    failed = store.get_pending(pending["id"])
+    assert failed["status"] == "running"
+    assert failed["run_id"] == ""
+
+    _clear_done_update_failure(tmp_path / "app.db")
+    history = list(failed["tool_history"])
+    finish = domain.run_tool(store.get(record["id"]), "finish", {})
+    history.append({"tool": "finish", "args": {}, "reason": "恢复提交", "result": finish})
+    output = {
+        "title": "观察结论",
+        "summary": finish["summary"],
+        "status": finish["status"],
+        "steps": history,
+        "branch": "excluded",
+    }
+    run = store.finalize_pending(
+        failed["id"],
+        failed["claim_token"],
+        record["id"],
+        input_data={"request": failed["request_json"], "history": history},
+        output=output,
+        provider="byok",
+        model=failed["config_snapshot"]["model_name"],
+    )
+    assert calls["n"] == 4
+    assert len(store.list_runs(record["id"])) == 1
+    assert store.get_pending(pending["id"])["status"] == "done"
+    assert [step["tool"] for step in run["output"]["steps"]] == [
+        "list_excluded",
+        "candidate_detail",
+        "budget_policy",
+        "finish",
+    ]
+

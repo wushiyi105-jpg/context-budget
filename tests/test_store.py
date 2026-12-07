@@ -392,6 +392,106 @@ def test_finalize_is_atomic_and_idempotent(tmp_path):
     assert len(store.list_runs(record["id"])) == 1
 
 
+def _inject_done_update_failure(path):
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TRIGGER fail_pending_done BEFORE UPDATE OF status ON ai_pending "
+        "WHEN NEW.status='done' BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END"
+    )
+    conn.commit()
+    conn.close()
+
+
+def _clear_done_update_failure(path):
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TRIGGER fail_pending_done")
+    conn.commit()
+    conn.close()
+
+
+def test_finalize_rolls_back_run_insert_when_pending_done_update_fails(tmp_path):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    pending = create_pending(store, record, capability="judge")
+    claimed = store.claim_pending(pending["id"], record["id"])
+    _inject_done_update_failure(tmp_path / "app.db")
+    with pytest.raises(sqlite3.IntegrityError, match="injected finalize failure"):
+        store.finalize_pending(
+            pending["id"],
+            claimed["claim_token"],
+            record["id"],
+            input_data={"request": claimed["request_json"]},
+            output={"body": "must roll back"},
+            provider="byok",
+            model="synthetic",
+        )
+    assert store.list_runs(record["id"]) == []
+    failed = store.get_pending(pending["id"])
+    assert failed["status"] == "running"
+    assert failed["run_id"] == ""
+
+    _clear_done_update_failure(tmp_path / "app.db")
+    run = store.finalize_pending(
+        pending["id"],
+        failed["claim_token"],
+        record["id"],
+        input_data={"request": claimed["request_json"]},
+        output={"body": "after recovery"},
+        provider="byok",
+        model="synthetic",
+    )
+    assert len(store.list_runs(record["id"])) == 1
+    assert store.get_pending(pending["id"])["status"] == "done"
+    assert store.get_pending(pending["id"])["run_id"] == run["id"]
+
+    again = store.finalize_pending(
+        pending["id"],
+        failed["claim_token"],
+        record["id"],
+        input_data={"request": claimed["request_json"]},
+        output={"body": "duplicate"},
+        provider="byok",
+        model="synthetic",
+    )
+    assert again["id"] == run["id"]
+    assert len(store.list_runs(record["id"])) == 1
+
+
+def test_concurrent_finalize_returns_one_run_and_one_done_state(tmp_path):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    pending = create_pending(store, record, capability="judge")
+    claimed = store.claim_pending(pending["id"], record["id"])
+    barrier = threading.Barrier(2)
+    outcomes = []
+
+    def finalize(index):
+        barrier.wait()
+        try:
+            run = store.finalize_pending(
+                pending["id"],
+                claimed["claim_token"],
+                record["id"],
+                input_data={"request": claimed["request_json"]},
+                output={"body": f"result-{index}"},
+                provider="byok",
+                model="synthetic",
+            )
+            outcomes.append(("ok", run["id"]))
+        except Exception as exc:
+            outcomes.append(("error", str(exc)))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(finalize, [1, 2]))
+    assert [kind for kind, _ in outcomes].count("ok") == 2
+    assert len({run_id for kind, run_id in outcomes if kind == "ok"}) == 1
+    assert len(store.list_runs(record["id"])) == 1
+    assert store.get_pending(pending["id"])["status"] == "done"
+
+
+
 def test_late_result_after_failure_writes_no_orphan_run(tmp_path):
     store = Store(tmp_path / "app.db")
     record = make_pack(store)
