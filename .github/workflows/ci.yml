@@ -87,7 +87,7 @@ jobs:
           assert m["real_model_sent"] is False
           assert m["synthetic_model_calls"] > 0
           assert m["key_leak"] is False
-          tools = [s["tool"] for s in m["observe_branches"]["excluded"]["tools"]]
+          tools = m["observe_branches"]["excluded"]["tools"]
           assert tools == ["list_excluded", "candidate_detail", "budget_policy", "finish"], tools
           assert len(m["files"]) >= 21
           print("evidence ok", len(m["files"]), m["synthetic_model_calls"])
