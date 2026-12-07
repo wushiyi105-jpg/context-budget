@@ -60,7 +60,7 @@ def complete(
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
-            "User-Agent": "context-budget/0.2",
+            "User-Agent": "context-budget/0.2.1",
         },
     )
     started = time.monotonic()

@@ -56,7 +56,7 @@ def test_health_landing_and_help(live):
     port, _ = live
     status, _, body = request(port, "GET", "/api/health")
     assert status == 200
-    assert b'"schema_version": 2' in body
+    assert b'"schema_version": 3' in body
     status, _, body = request(port, "GET", "/")
     assert status == 200 and b"Context Budget" in body
     status, _, body = request(port, "GET", "/help")

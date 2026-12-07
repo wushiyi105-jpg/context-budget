@@ -345,7 +345,7 @@ def page_pending(pending: dict[str, Any], record: dict[str, Any], error: str = "
 {err}<div class="split"><section class="card"><h2>发送预览</h2>
 <div class="pill-row"><span class="chip dark">{e(preview.get("capability"))}</span><span class="chip">第 {pending["step"] + 1} 步</span><span class="chip">{e(preview.get("provider"))}</span><span class="chip">{e(preview.get("model"))}</span>
 <span class="chip">Key {e(preview.get("key_fingerprint") or "-")}</span><span class="chip">配置代际 {e(preview.get("config_generation"))}</span></div>
-<table><tbody><tr><th>端点</th><td class="mono">{e(preview.get("base_url"))}</td></tr><tr><th>记录版本</th><td>{e(preview.get("record_version"))}</td></tr>
+<table><tbody><tr><th>端点</th><td class="mono">{e(preview.get("base_url"))}</td></tr><tr><th>模型</th><td class="mono">{e(preview.get("model"))}</td></tr><tr><th>输出上限 / 超时</th><td>{e(preview.get("max_tokens"))} tokens / {e(preview.get("timeout_seconds"))}s</td></tr><tr><th>记录版本</th><td>{e(preview.get("record_version"))}</td></tr>
 <tr><th>消息数</th><td>{e(preview.get("message_count"))}</td></tr><tr><th>发送摘要</th><td class="mono tiny">{e(pending.get("send_digest",""))}</td></tr></tbody></table>
 <details><summary>查看将要发送的 messages（不含 API Key）</summary><pre>{e(json.dumps(preview.get("messages"), ensure_ascii=False, indent=2))}</pre></details>
 {action_block}
@@ -371,6 +371,7 @@ def page_settings(settings: dict[str, Any], message: str = "", error: str = "") 
 <div class="grid g2"><div><label for="timeout_seconds">超时（秒）</label><input id="timeout_seconds" name="timeout_seconds" type="number" min="1" max="120" value="{e(settings["timeout_seconds"])}"></div>
 <div><label for="max_output_tokens">单次输出上限</label><input id="max_output_tokens" name="max_output_tokens" type="number" min="64" max="4096" value="{e(settings["max_output_tokens"])}"></div></div>
 <label for="daily_limit">每日 BYOK 上限</label><input id="daily_limit" name="daily_limit" type="number" min="0" max="10000" value="{e(settings["daily_limit"])}">
+<div class="hint">按 UTC 日统计实际领取发送次数；0 表示禁用 BYOK 外发，取消或过期的预览不计数。</div>
 <label for="api_key">API Key（留空则保留现有）</label><input id="api_key" name="api_key" type="password" autocomplete="new-password" placeholder="sk-…">
 <div class="hint">Key 不会显示在页面或导出中；保存后仅显示指纹。配置变化会使旧确认单失效。</div>
 <div class="actions" style="margin-top:18px"><button class="btn" type="submit">保存设置</button><a class="btn quiet" href="/app">返回</a></div></section>

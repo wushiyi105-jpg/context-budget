@@ -82,7 +82,7 @@ jobs:
           import json
           from pathlib import Path
           m = json.loads(Path("ui-evidence/manifest.json").read_text(encoding="utf-8"))
-          assert m["version"] == "0.2.0"
+          assert m["version"] == "0.2.1"
           assert m["horizontal_overflow"] is False
           assert m["real_model_sent"] is False
           assert m["synthetic_model_calls"] > 0

@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
 
-LATEST = 2
+LATEST = 3
 
 BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS records (
@@ -96,6 +96,20 @@ VERSION2_COLUMNS = {
 }
 
 
+VERSION3_SCHEMA = """
+CREATE TABLE IF NOT EXISTS ai_attempts (
+    id TEXT PRIMARY KEY,
+    pending_id TEXT NOT NULL UNIQUE,
+    record_id TEXT NOT NULL,
+    day_utc TEXT NOT NULL,
+    attempt_at TEXT NOT NULL,
+    claim_token TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_attempts_day ON ai_attempts(day_utc);
+CREATE INDEX IF NOT EXISTS idx_ai_attempts_record ON ai_attempts(record_id, attempt_at DESC);
+"""
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -124,4 +138,7 @@ def migrate(conn: sqlite3.Connection) -> int:
             (_now(),),
         )
         conn.execute("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?)", (_now(),))
+    if 3 not in applied:
+        conn.executescript(VERSION3_SCHEMA)
+        conn.execute("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?)", (_now(),))
     return LATEST

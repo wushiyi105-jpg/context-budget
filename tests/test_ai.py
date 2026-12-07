@@ -1,4 +1,7 @@
 import json
+import sqlite3
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -22,7 +25,7 @@ def byok(store, **overrides):
         "daily_limit": "20",
     }
     values.update(overrides)
-    return store.save_settings(values, api_key="sk-test-secret")
+    return store.save_settings(values, api_key=overrides.pop("api_key", "sk-test-secret"))
 
 
 def test_local_preview_persists_all_four_capabilities(tmp_path):
@@ -36,22 +39,28 @@ def test_local_preview_persists_all_four_capabilities(tmp_path):
     assert len(store.list_runs(record["id"])) == 4
 
 
-def test_byok_preview_does_not_call_model_and_hides_key(tmp_path, monkeypatch):
+def test_byok_preview_freezes_complete_target_and_hides_key(tmp_path, monkeypatch):
     store = Store(tmp_path / "app.db")
     record = make_pack(store)
-    byok(store)
+    byok(store, base_url="https://example.invalid/v1/chat/completions", max_output_tokens="321", timeout_seconds="7")
 
     def explode(**kwargs):
         raise AssertionError("preview must not call the model")
 
     monkeypatch.setattr(ai.model, "complete", explode)
-    outcome = ai.preview(store, record, "observe")
-    assert outcome["mode"] == "byok"
-    pending = outcome["pending"]
+    pending = ai.preview(store, record, "observe")["pending"]
+    preview = pending["preview"]
     assert pending["status"] == "pending"
-    assert pending["config_snapshot"]["key_fingerprint"]
+    assert preview["base_url"] == "https://example.invalid/v1/chat/completions"
+    assert preview["model"] == "synthetic"
+    assert preview["max_tokens"] == 321
+    assert preview["timeout_seconds"] == 7
+    assert preview["key_fingerprint"]
+    assert preview["config_generation"] == 1
+    assert preview["message_count"] == 2
+    assert preview["messages"][0]["role"] == "system"
+    assert pending["send_digest"] == domain.digest(pending["request_json"])
     assert "sk-test-secret" not in json.dumps(pending, ensure_ascii=False)
-    assert pending["preview"]["messages"][0]["role"] == "system"
 
 
 def test_byok_judge_confirm_saves_run(tmp_path, monkeypatch):
@@ -61,14 +70,17 @@ def test_byok_judge_confirm_saves_run(tmp_path, monkeypatch):
 
     def fake(**kwargs):
         assert kwargs["api_key"] == "sk-test-secret"
+        assert kwargs["base_url"] == "https://example.invalid/v1"
+        assert kwargs["model"] == "synthetic"
         return ModelResult("风险可控", 10, 4, 12)
 
     monkeypatch.setattr(ai.model, "complete", fake)
-    outcome = ai.preview(store, record, "judge")
-    result = ai.confirm(store, outcome["pending"]["id"], record["id"])
+    pending = ai.preview(store, record, "judge")["pending"]
+    result = ai.confirm(store, pending["id"], record["id"])
     assert result["done"] is True
     assert result["run"]["output"]["body"] == "风险可控"
-    assert store.get_pending(outcome["pending"]["id"])["status"] == "done"
+    assert store.get_pending(pending["id"])["status"] == "done"
+    assert store.remote_attempts_today() == 1
 
 
 def test_observe_branches_on_actual_tool_results(tmp_path, monkeypatch):
@@ -93,11 +105,11 @@ def test_observe_branches_on_actual_tool_results(tmp_path, monkeypatch):
         return ModelResult(json.dumps(content, ensure_ascii=False), 5, 3, 8)
 
     monkeypatch.setattr(ai.model, "complete", fake)
-    outcome = ai.preview(store, record, "observe")
-    pending = outcome["pending"]
+    pending = ai.preview(store, record, "observe")["pending"]
     for _ in range(3):
         step = ai.confirm(store, pending["id"], record["id"])
         assert step["done"] is False
+        assert step["pending"]["send_digest"] == domain.digest(step["pending"]["request_json"])
         pending = step["pending"]
     final = ai.confirm(store, pending["id"], record["id"])
     assert final["done"] is True
@@ -110,6 +122,7 @@ def test_observe_branches_on_actual_tool_results(tmp_path, monkeypatch):
         "finish",
     ]
     assert calls["n"] == 4
+    assert store.remote_attempts_today() == 4
 
 
 def test_observe_clean_branch_uses_two_steps(tmp_path, monkeypatch):
@@ -132,6 +145,7 @@ def test_observe_clean_branch_uses_two_steps(tmp_path, monkeypatch):
     assert final["done"] is True
     assert [step["tool"] for step in final["run"]["output"]["steps"]] == ["list_excluded", "finish"]
     assert final["run"]["output"]["branch"] == "clean"
+    assert store.remote_attempts_today() == 2
 
 
 def test_unknown_tool_fails_pending(tmp_path, monkeypatch):
@@ -158,15 +172,143 @@ def test_stale_record_blocks_confirmation(tmp_path, monkeypatch):
     store.update_result(record["id"], {**record["result"], "memo": "changed"}, 0)
     with pytest.raises(RuntimeError, match="预览后已更新"):
         ai.confirm(store, pending["id"], record["id"])
+    assert store.get_pending(pending["id"])["status"] == "error"
+    assert store.remote_attempts_today() == 0
 
 
-def test_daily_limit_blocks_new_preview(tmp_path):
+def test_preview_rejects_config_drift_before_insert(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    original = store.create_pending
+
+    def drift(**kwargs):
+        byok(store, model_name="changed-between-capture-and-insert")
+        return original(**kwargs)
+
+    monkeypatch.setattr(store, "create_pending", drift)
+    with pytest.raises(RuntimeError, match="预览期间"):
+        ai.preview(store, record, "judge")
+    assert store.remote_attempts_today() == 0
+
+
+def test_aba_config_change_invalidates_pending(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    pending = ai.preview(store, record, "judge")["pending"]
+    byok(store, model_name="other")
+    byok(store, model_name="synthetic")
+    monkeypatch.setattr(ai.model, "complete", lambda **kwargs: (_ for _ in ()).throw(AssertionError("must not send")))
+    with pytest.raises(RuntimeError, match="配置"):
+        ai.confirm(store, pending["id"], record["id"])
+    assert store.remote_attempts_today() == 0
+
+
+def test_claim_after_config_change_uses_frozen_target_and_writes_no_run(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    pending = ai.preview(store, record, "judge")["pending"]
+    captured = {}
+
+    def fake(**kwargs):
+        captured.update(kwargs)
+        byok(store, base_url="https://changed.invalid/v1", model_name="changed-model", api_key="sk-rotated")
+        return ModelResult("should not persist", 1, 1, 1)
+
+    monkeypatch.setattr(ai.model, "complete", fake)
+    with pytest.raises(RuntimeError, match="配置"):
+        ai.confirm(store, pending["id"], record["id"])
+    assert captured["base_url"] == pending["preview"]["base_url"]
+    assert captured["model"] == pending["preview"]["model"]
+    assert captured["api_key"] == "sk-test-secret"
+    assert store.list_runs(record["id"]) == []
+    assert store.get_pending(pending["id"])["status"] == "error"
+
+
+def test_key_change_after_claim_uses_frozen_key_and_no_orphan(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    pending = ai.preview(store, record, "judge")["pending"]
+    captured = {}
+
+    def fake(**kwargs):
+        captured.update(kwargs)
+        byok(store, api_key="sk-rotated")
+        return ModelResult("should not persist", 1, 1, 1)
+
+    monkeypatch.setattr(ai.model, "complete", fake)
+    with pytest.raises(RuntimeError, match="配置"):
+        ai.confirm(store, pending["id"], record["id"])
+    assert captured["api_key"] == "sk-test-secret"
+    assert store.list_runs(record["id"]) == []
+
+
+def test_record_change_during_call_leaves_no_orphan_run(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    pending = ai.preview(store, record, "judge")["pending"]
+
+    def fake(**kwargs):
+        store.update_result(record["id"], {**record["result"], "memo": "changed-during-call"}, 0)
+        return ModelResult("late", 1, 1, 1)
+
+    monkeypatch.setattr(ai.model, "complete", fake)
+    with pytest.raises(RuntimeError, match="记录"):
+        ai.confirm(store, pending["id"], record["id"])
+    assert store.list_runs(record["id"]) == []
+    assert store.get_pending(pending["id"])["status"] == "error"
+
+
+def test_tampered_pending_messages_are_rejected_before_send(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    pending = ai.preview(store, record, "observe")["pending"]
+    with sqlite3.connect(tmp_path / "app.db") as conn:
+        conn.execute("UPDATE ai_pending SET messages=? WHERE id=?", (json.dumps([{"role": "user", "content": "tampered"}]), pending["id"]))
+    monkeypatch.setattr(ai.model, "complete", lambda **kwargs: (_ for _ in ()).throw(AssertionError("must not send")))
+    with pytest.raises(RuntimeError, match="不一致"):
+        ai.confirm(store, pending["id"], record["id"])
+    assert store.get_pending(pending["id"])["status"] == "error"
+    assert store.remote_attempts_today() == 0
+
+
+def test_step_config_change_blocks_next_and_recomputes_send_digest(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    calls = {"n": 0}
+
+    def fake(**kwargs):
+        calls["n"] += 1
+        return ModelResult('{"action":"list_excluded","args":{},"reason":"先看舍弃"}', 1, 1, 1)
+
+    monkeypatch.setattr(ai.model, "complete", fake)
+    first = ai.preview(store, record, "observe")["pending"]
+    second = ai.confirm(store, first["id"], record["id"])["pending"]
+    assert second["send_digest"] == domain.digest(second["request_json"])
+    assert second["send_digest"] != first["send_digest"]
+    byok(store, model_name="changed-between-steps")
+    with pytest.raises(RuntimeError, match="配置"):
+        ai.confirm(store, second["id"], record["id"])
+    assert calls["n"] == 1
+    assert store.list_runs(record["id"]) == []
+
+
+def test_daily_limit_blocks_claim_not_preview(tmp_path):
     store = Store(tmp_path / "app.db")
     record = make_pack(store)
     byok(store, daily_limit="1")
-    ai.preview(store, record, "judge")
+    first = ai.preview(store, record, "judge")["pending"]
+    ai.confirm(store, first["id"], record["id"])
+    second = ai.preview(store, record, "judge")["pending"]
     with pytest.raises(ValueError, match="上限"):
-        ai.preview(store, record, "explain")
+        ai.confirm(store, second["id"], record["id"])
+    assert store.get_pending(second["id"])["status"] == "pending"
 
 
 def test_missing_key_is_reported(tmp_path):
@@ -175,3 +317,52 @@ def test_missing_key_is_reported(tmp_path):
     store.save_settings({"mode": "byok", "base_url": "https://example.invalid/v1"})
     with pytest.raises(ValueError, match="API Key"):
         ai.preview(store, record, "judge")
+
+
+def test_actual_synthetic_http_request_matches_preview(tmp_path):
+    captured = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length))
+            captured.update(
+                path=self.path,
+                authorization=self.headers.get("Authorization"),
+                body=body,
+            )
+            payload = json.dumps(
+                {
+                    "choices": [{"message": {"content": "synthetic http ok"}}],
+                    "usage": {"prompt_tokens": 7, "completion_tokens": 3},
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        store = Store(tmp_path / "app.db")
+        record = make_pack(store)
+        base_url = f"http://127.0.0.1:{httpd.server_port}/v1"
+        byok(store, base_url=base_url, model_name="synthetic-http", max_output_tokens="123")
+        pending = ai.preview(store, record, "judge")["pending"]
+        run = ai.confirm(store, pending["id"], record["id"])["run"]
+        assert captured["path"] == "/v1/chat/completions"
+        assert captured["authorization"] == "Bearer sk-test-secret"
+        assert captured["body"]["model"] == pending["preview"]["model"]
+        assert captured["body"]["max_tokens"] == pending["preview"]["max_tokens"]
+        assert captured["body"]["messages"] == pending["preview"]["messages"]
+        assert run["output"]["body"] == "synthetic http ok"
+        assert store.remote_attempts_today() == 1
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

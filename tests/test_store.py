@@ -1,4 +1,7 @@
+import json
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -24,19 +27,86 @@ def byok(store, **overrides):
     return store.save_settings(values, api_key="sk-test-secret")
 
 
-def create_pending(store, record, capability="observe"):
-    settings = store.settings_snapshot()
-    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+def pending_parts(store, record, capability="observe", history=None, messages=None):
+    snapshot = store.capture(record["id"])
+    config = snapshot["config"]
+    messages = messages or [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    history = history or []
+    request = {
+        "messages": messages,
+        "base_url": config["base_url"],
+        "model": config["model_name"],
+        "max_tokens": config["max_output_tokens"],
+        "timeout_seconds": config["timeout_seconds"],
+        "record_id": record["id"],
+        "record_version": record["version"],
+        "history": history,
+    }
+    preview = {
+        "capability": capability,
+        "record_id": record["id"],
+        "record_version": record["version"],
+        "step": len(history),
+        "provider": "byok",
+        "base_url": config["base_url"],
+        "model": config["model_name"],
+        "key_fingerprint": config["key_fingerprint"],
+        "config_generation": config["generation"],
+        "max_tokens": config["max_output_tokens"],
+        "timeout_seconds": config["timeout_seconds"],
+        "daily_limit": config["daily_limit"],
+        "message_count": len(messages),
+        "messages": messages,
+    }
+    return snapshot, messages, preview, request
+
+
+def create_pending(store, record, capability="observe", history=None, messages=None):
+    snapshot, messages, preview, request = pending_parts(store, record, capability, history, messages)
     return store.create_pending(
         record_id=record["id"],
         capability=capability,
         payload={"record_version": record["version"]},
         messages=messages,
-        preview={"capability": capability},
-        request={"messages": messages, "model": settings["model_name"]},
+        preview=preview,
+        request=request,
         provider="byok",
-        model=settings["model_name"],
+        model=snapshot["config"]["model_name"],
+        snapshot=snapshot,
     )
+
+
+def next_parts(store, pending, history):
+    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": json.dumps({"history": history})}]
+    snapshot = store.capture(pending["record_id"])
+    config = snapshot["config"]
+    request = {
+        "messages": messages,
+        "base_url": config["base_url"],
+        "model": config["model_name"],
+        "max_tokens": config["max_output_tokens"],
+        "timeout_seconds": config["timeout_seconds"],
+        "record_id": pending["record_id"],
+        "record_version": snapshot["record"]["version"],
+        "history": history,
+    }
+    preview = {
+        "capability": pending["capability"],
+        "record_id": pending["record_id"],
+        "record_version": snapshot["record"]["version"],
+        "step": len(history),
+        "provider": "byok",
+        "base_url": config["base_url"],
+        "model": config["model_name"],
+        "key_fingerprint": config["key_fingerprint"],
+        "config_generation": config["generation"],
+        "max_tokens": config["max_output_tokens"],
+        "timeout_seconds": config["timeout_seconds"],
+        "daily_limit": config["daily_limit"],
+        "message_count": len(messages),
+        "messages": messages,
+    }
+    return messages, preview, request
 
 
 def test_save_update_and_version_conflict(tmp_path):
@@ -64,8 +134,10 @@ def test_migration_repairs_legacy_database(tmp_path):
     with sqlite3.connect(path) as check:
         versions = {row[0] for row in check.execute("SELECT version FROM schema_migrations")}
         columns = {row[1] for row in check.execute("PRAGMA table_info(records)")}
-    assert versions == {1, 2}
+        attempts = {row[0] for row in check.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert versions == {1, 2, 3}
     assert {"version", "updated_at"} <= columns
+    assert "ai_attempts" in attempts
 
 
 def test_settings_are_encrypted_and_generation_changes(tmp_path):
@@ -120,6 +192,7 @@ def test_pending_lifecycle_and_stale_record_rejected(tmp_path):
     store.update_result(record["id"], record["result"], 0)
     with pytest.raises(RuntimeError, match="预览后已更新"):
         store.claim_pending(second["id"], record["id"])
+    assert store.get_pending(second["id"])["status"] == "error"
 
 
 def test_pending_rejects_config_and_context_drift(tmp_path):
@@ -130,6 +203,7 @@ def test_pending_rejects_config_and_context_drift(tmp_path):
     byok(store, model_name="changed")
     with pytest.raises(RuntimeError, match="配置"):
         store.claim_pending(pending["id"], record["id"])
+    assert store.get_pending(pending["id"])["status"] == "error"
 
     store2 = Store(tmp_path / "second.db")
     record2 = make_pack(store2)
@@ -138,6 +212,7 @@ def test_pending_rejects_config_and_context_drift(tmp_path):
     make_pack(store2, query="另一个")
     with pytest.raises(RuntimeError, match="上下文集合"):
         store2.claim_pending(pending2["id"], record2["id"])
+    assert store2.get_pending(pending2["id"])["status"] == "error"
 
 
 def test_pending_expiry_and_cancel(tmp_path):
@@ -150,45 +225,189 @@ def test_pending_expiry_and_cancel(tmp_path):
     with pytest.raises(RuntimeError, match="过期"):
         store.claim_pending(pending["id"], record["id"])
     assert store.get_pending(pending["id"])["status"] == "expired"
+    assert store.remote_attempts_today() == 0
 
 
-def test_next_pending_and_recovery_are_idempotent(tmp_path):
+def test_preview_snapshot_rejects_drift_before_insert(tmp_path):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    snapshot, messages, preview, request = pending_parts(store, record)
+    byok(store, model_name="changed")
+    with pytest.raises(RuntimeError, match="预览期间"):
+        store.create_pending(
+            record_id=record["id"],
+            capability="observe",
+            payload={"record_version": record["version"]},
+            messages=messages,
+            preview=preview,
+            request=request,
+            provider="byok",
+            model="synthetic",
+            snapshot=snapshot,
+        )
+    assert store.remote_attempts_today() == 0
+
+
+def test_next_pending_recomputes_send_digest_and_recovers_idempotently(tmp_path):
     store = Store(tmp_path / "app.db")
     record = make_pack(store)
     byok(store)
     pending = create_pending(store, record)
     claimed = store.claim_pending(pending["id"], record["id"])
-    nxt = store.finish_pending_and_create_next(
+    history = [{"tool": "list_excluded", "args": {}, "reason": "先看舍弃", "result": {"excluded": []}}]
+    messages, preview, request = next_parts(store, claimed, history)
+    nxt = store.advance_pending(
         pending["id"],
         claimed["claim_token"],
-        "",
-        messages=[{"role": "system", "content": "s"}],
-        preview={"capability": "observe"},
-        request={"messages": [], "history": []},
+        record["id"],
+        messages=messages,
+        preview=preview,
+        request=request,
         provider="byok",
         model="synthetic",
     )
     assert nxt["step"] == 1
+    assert nxt["send_digest"] == domain.digest(request)
+    assert nxt["send_digest"] != pending["send_digest"]
+    assert nxt["tool_history"] == history
     assert store.recover_confirmation(pending["id"])["id"] == nxt["id"]
-    again = store.finish_pending_and_create_next(
+    again = store.advance_pending(
         pending["id"],
         claimed["claim_token"],
-        "",
-        messages=[{"role": "system", "content": "s"}],
-        preview={},
-        request={},
+        record["id"],
+        messages=messages,
+        preview=preview,
+        request=request,
         provider="byok",
         model="synthetic",
     )
     assert again["id"] == nxt["id"]
 
 
-def test_daily_attempt_count_and_cancel(tmp_path):
+def test_cancel_and_expired_do_not_consume_attempts(tmp_path):
     store = Store(tmp_path / "app.db")
     record = make_pack(store)
     byok(store, daily_limit="2")
+    cancelled = create_pending(store, record)
+    store.cancel_pending(cancelled["id"])
+    expired = create_pending(store, record)
+    with sqlite3.connect(tmp_path / "app.db") as conn:
+        conn.execute("UPDATE ai_pending SET expires_at='2000-01-01T00:00:00+00:00' WHERE id=?", (expired["id"],))
+    with pytest.raises(RuntimeError, match="过期"):
+        store.claim_pending(expired["id"], record["id"])
+    assert store.remote_attempts_today() == 0
+    live = create_pending(store, record)
+    store.claim_pending(live["id"], record["id"])
+    assert store.remote_attempts_today() == 1
+
+
+def test_daily_limit_zero_disables_remote_claims(tmp_path):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store, daily_limit="0")
+    pending = create_pending(store, record)
+    with pytest.raises(ValueError, match="上限为 0"):
+        store.claim_pending(pending["id"], record["id"])
+    assert store.get_pending(pending["id"])["status"] == "pending"
+    assert store.remote_attempts_today() == 0
+
+
+def test_daily_limit_concurrent_claim_counts_once(tmp_path):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store, daily_limit="1")
     first = create_pending(store, record)
-    create_pending(store, record)
-    assert store.remote_attempts_today() == 2
-    store.cancel_pending(first["id"])
-    assert store.get_pending(first["id"])["status"] == "cancelled"
+    second = create_pending(store, record)
+    barrier = threading.Barrier(2)
+    outcomes = []
+
+    def claim(pending_id):
+        barrier.wait()
+        try:
+            outcomes.append(("ok", store.claim_pending(pending_id, record["id"])["id"]))
+        except Exception as exc:
+            outcomes.append(("error", str(exc)))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(claim, [first["id"], second["id"]]))
+    assert sum(1 for kind, _ in outcomes if kind == "ok") == 1
+    assert any("上限" in value for kind, value in outcomes if kind == "error")
+    assert store.remote_attempts_today() == 1
+
+
+def test_cross_day_attempts_do_not_block_today(tmp_path):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store, daily_limit="1")
+    first = create_pending(store, record)
+    store.claim_pending(first["id"], record["id"])
+    assert store.remote_attempts_today() == 1
+    with sqlite3.connect(tmp_path / "app.db") as conn:
+        conn.execute("UPDATE ai_attempts SET day_utc='2000-01-01'")
+    assert store.remote_attempts_today() == 0
+    second = create_pending(store, record)
+    assert store.claim_pending(second["id"], record["id"])["status"] == "running"
+
+
+def test_tampered_request_or_messages_fails_without_attempt(tmp_path):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    pending = create_pending(store, record)
+    with sqlite3.connect(tmp_path / "app.db") as conn:
+        conn.execute("UPDATE ai_pending SET messages=? WHERE id=?", (json.dumps([{"role": "user", "content": "tampered"}]), pending["id"]))
+    with pytest.raises(RuntimeError, match="不一致"):
+        store.claim_pending(pending["id"], record["id"])
+    assert store.get_pending(pending["id"])["status"] == "error"
+    assert store.remote_attempts_today() == 0
+
+
+def test_finalize_is_atomic_and_idempotent(tmp_path):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    pending = create_pending(store, record)
+    claimed = store.claim_pending(pending["id"], record["id"])
+    run = store.finalize_pending(
+        pending["id"],
+        claimed["claim_token"],
+        record["id"],
+        input_data={"request": claimed["request_json"]},
+        output={"body": "ok"},
+        provider="byok",
+        model="synthetic",
+    )
+    assert store.get_pending(pending["id"])["status"] == "done"
+    again = store.finalize_pending(
+        pending["id"],
+        claimed["claim_token"],
+        record["id"],
+        input_data={"request": claimed["request_json"]},
+        output={"body": "duplicate"},
+        provider="byok",
+        model="synthetic",
+    )
+    assert again["id"] == run["id"]
+    assert len(store.list_runs(record["id"])) == 1
+
+
+def test_finalize_config_drift_leaves_no_orphan_run(tmp_path):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    pending = create_pending(store, record)
+    claimed = store.claim_pending(pending["id"], record["id"])
+    byok(store, model_name="changed-after-claim")
+    with pytest.raises(RuntimeError, match="配置"):
+        store.finalize_pending(
+            pending["id"],
+            claimed["claim_token"],
+            record["id"],
+            input_data={"request": claimed["request_json"]},
+            output={"body": "late"},
+            provider="byok",
+            model="changed-after-claim",
+        )
+    assert store.list_runs(record["id"]) == []
+    assert store.get_pending(pending["id"])["status"] == "error"
