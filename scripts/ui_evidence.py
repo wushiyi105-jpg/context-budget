@@ -323,7 +323,16 @@ def main() -> None:
             page.wait_for_url(re.compile(r"/app/packs/[a-f0-9]{12}$"), timeout=15000)
             keyboard_run = page.url.rsplit("/", 1)[-1]
             capture(page, base, f"/app/packs/{keyboard_run}", "19-keyboard-created-1280.png", out, 1280, manifest)
-            capture(page, base, f"/app/packs/{dirty}/export", "20-export-390.png", out, 390, manifest, check_overflow=False)
+            capture(
+                page,
+                base,
+                f"/app/packs/{dirty}/export?inline=1",
+                "20-export-390.png",
+                out,
+                390,
+                manifest,
+                check_overflow=False,
+            )
             browser.close()
 
         status, data = get(port, f"/app/packs/{dirty}/export")

@@ -187,14 +187,10 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[:2] == ["app", "packs"] and parts[3] == "export":
             record = _record_or_404(store, parts[2])
             data = json.dumps(export_payload(store, record), ensure_ascii=False, indent=2).encode("utf-8")
-            return (
-                200,
-                {
-                    "Content-Type": "application/json; charset=utf-8",
-                    "Content-Disposition": f'attachment; filename="context-budget-{record["id"]}.json"',
-                },
-                data,
-            )
+            headers = {"Content-Type": "application/json; charset=utf-8"}
+            if not query.get("inline"):
+                headers["Content-Disposition"] = f'attachment; filename="context-budget-{record["id"]}.json"'
+            return 200, headers, data
         if len(parts) == 4 and parts[:2] == ["app", "ai"] and parts[2] == "runs":
             run = store.get_run(parts[3])
             if not run:
