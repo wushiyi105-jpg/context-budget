@@ -299,10 +299,11 @@ def test_step_config_change_blocks_next_and_recomputes_send_digest(tmp_path, mon
     assert store.list_runs(record["id"]) == []
 
 
-def test_daily_limit_blocks_claim_not_preview(tmp_path):
+def test_daily_limit_blocks_claim_not_preview(tmp_path, monkeypatch):
     store = Store(tmp_path / "app.db")
     record = make_pack(store)
     byok(store, daily_limit="1")
+    monkeypatch.setattr(ai.model, "complete", lambda **kwargs: ModelResult("ok", 1, 1, 1))
     first = ai.preview(store, record, "judge")["pending"]
     ai.confirm(store, first["id"], record["id"])
     second = ai.preview(store, record, "judge")["pending"]
