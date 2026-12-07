@@ -406,7 +406,8 @@ def test_confirm_fault_after_run_insert_rolls_back_and_resume_does_not_resend(tm
     failed = store.get_pending(pending["id"])
     assert failed["status"] == "running"
     assert failed["run_id"] == ""
-    assert store.recover_confirmation(pending["id"])["status"] == "running"
+    with pytest.raises(RuntimeError, match="未自动重发"):
+        store.recover_confirmation(pending["id"])
     assert calls["n"] == 1
 
     _clear_done_update_failure(tmp_path / "app.db")
@@ -468,7 +469,8 @@ def test_observe_final_fault_rolls_back_and_resume_does_not_resend(tmp_path, mon
     failed = store.get_pending(pending["id"])
     assert failed["status"] == "running"
     assert failed["run_id"] == ""
-    assert store.recover_confirmation(pending["id"])["status"] == "running"
+    with pytest.raises(RuntimeError, match="未自动重发"):
+        store.recover_confirmation(pending["id"])
     assert calls["n"] == 4
 
     _clear_done_update_failure(tmp_path / "app.db")
