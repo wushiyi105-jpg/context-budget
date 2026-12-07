@@ -392,6 +392,27 @@ def test_finalize_is_atomic_and_idempotent(tmp_path):
     assert len(store.list_runs(record["id"])) == 1
 
 
+def test_late_result_after_failure_writes_no_orphan_run(tmp_path):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    pending = create_pending(store, record)
+    claimed = store.claim_pending(pending["id"], record["id"])
+    store.fail_pending(pending["id"], claimed["claim_token"], "network timeout")
+    with pytest.raises(RuntimeError, match="令牌失效|已被处理"):
+        store.finalize_pending(
+            pending["id"],
+            claimed["claim_token"],
+            record["id"],
+            input_data={"request": claimed["request_json"]},
+            output={"body": "late"},
+            provider="byok",
+            model="synthetic",
+        )
+    assert store.list_runs(record["id"]) == []
+    assert store.get_pending(pending["id"])["status"] == "error"
+
+
 def test_finalize_config_drift_leaves_no_orphan_run(tmp_path):
     store = Store(tmp_path / "app.db")
     record = make_pack(store)
