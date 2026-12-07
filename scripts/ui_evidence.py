@@ -27,6 +27,7 @@ from app.store import Store
 
 class SyntheticModel(BaseHTTPRequestHandler):
     calls = 0
+    requests: list[dict] = []
 
     def _json(self, payload: dict) -> None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -40,6 +41,14 @@ class SyntheticModel(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
         type(self).calls += 1
+        auth = self.headers.get("Authorization", "")
+        type(self).requests.append(
+            {
+                "path": self.path,
+                "model": body.get("model"),
+                "authorization_sha256": hashlib.sha256(auth.encode("utf-8")).hexdigest()[:16],
+            }
+        )
         prompt = json.loads(body["messages"][1]["content"])
         history = prompt.get("history", [])
         if not history:
@@ -140,6 +149,7 @@ def main() -> None:
     synthetic = ThreadingHTTPServer(("127.0.0.1", 0), SyntheticModel)
     threading.Thread(target=synthetic.serve_forever, daemon=True).start()
     SyntheticModel.calls = 0
+    SyntheticModel.requests = []
     store = Store(Path(tmp.name) / "app.db")
     server.STORE = store
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
@@ -333,6 +343,36 @@ def main() -> None:
                 manifest,
                 check_overflow=False,
             )
+
+            status, location, body = post(port, f"/app/packs/{dirty}/ai/judge", {})
+            if status != 303:
+                raise AssertionError(f"drift preview failed: {status} {body[:200]}")
+            drift_pending = location.rsplit("/", 1)[-1]
+            capture(page, base, f"/app/ai/pending/{drift_pending}", "21-pending-frozen-target-1280.png", out, 1280, manifest)
+            calls_before_drift = SyntheticModel.calls
+            status, _, body = post(
+                port,
+                "/app/settings/ai",
+                {
+                    "mode": "byok",
+                    "base_url": f"http://127.0.0.1:{synthetic.server_port}/v1",
+                    "model_name": "synthetic-drift-model",
+                    "timeout_seconds": "5",
+                    "max_output_tokens": "256",
+                    "daily_limit": "20",
+                },
+            )
+            if status != 200:
+                raise AssertionError(f"drift settings change failed: {status} {body[:200]}")
+            status, _, body = post(port, f"/app/ai/pending/{drift_pending}/confirm", {"record_id": dirty})
+            if status != 409:
+                raise AssertionError(f"drift confirmation was not blocked: {status} {body[:200]}")
+            if SyntheticModel.calls != calls_before_drift:
+                raise AssertionError("drift-blocked confirmation sent a model request")
+            drift_record = store.get_pending(drift_pending)
+            if not drift_record or drift_record["status"] != "error":
+                raise AssertionError("drift confirmation did not become an error state")
+            capture(page, base, f"/app/ai/pending/{drift_pending}", "22-drift-blocked-1280.png", out, 1280, manifest)
             browser.close()
 
         status, data = get(port, f"/app/packs/{dirty}/export")
@@ -370,6 +410,14 @@ def main() -> None:
             "ui_list_limit": 500,
             "synthetic_model_sent": True,
             "synthetic_model_calls": SyntheticModel.calls,
+            "synthetic_http_targets": SyntheticModel.requests,
+            "drift_blocked": {
+                "pending_id": drift_pending,
+                "http_status": 409,
+                "pending_status": drift_record["status"],
+                "model_calls_before": calls_before_drift,
+                "model_calls_after": SyntheticModel.calls,
+            },
             "real_model_sent": False,
             "identity_authenticated": False,
             "screen_reader_tested": False,

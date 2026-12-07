@@ -87,6 +87,10 @@ jobs:
           assert m["real_model_sent"] is False
           assert m["synthetic_model_calls"] > 0
           assert m["key_leak"] is False
+          assert m["drift_blocked"]["http_status"] == 409
+          assert m["drift_blocked"]["model_calls_after"] == m["drift_blocked"]["model_calls_before"]
+          assert m["drift_blocked"]["pending_status"] == "error"
+          assert all(item["path"] == "/v1/chat/completions" for item in m["synthetic_http_targets"]), m["synthetic_http_targets"]
           tools = m["observe_branches"]["excluded"]["tools"]
           assert tools == ["list_excluded", "candidate_detail", "budget_policy", "finish"], tools
           assert len(m["files"]) >= 21
