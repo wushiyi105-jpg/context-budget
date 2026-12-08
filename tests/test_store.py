@@ -10,8 +10,21 @@ from app.store import Store
 
 
 def make_pack(store, query="总结投诉", budget="80", candidates="c1 | 退款 | 5 | 40\nc2 | 广告 | 1 | 50"):
-    result = domain.create({"query": query, "budget_tokens": budget, "candidates": candidates})
-    return store.save(domain.KIND, {"query": query, "budget_tokens": budget, "candidates": candidates}, result)
+    payload = {"query": query, "budget_tokens": budget, "candidates": candidates}
+    draft_result = domain.draft(payload)
+    rows = draft_result["candidates"]
+    selected, excluded, used = [], [], 0
+    for row in rows:
+        if used + int(row["tokens"]) <= int(budget):
+            selected.append(row["id"])
+            used += int(row["tokens"])
+        else:
+            excluded.append({"id": row["id"], "reason": "超出预算"})
+    result, _ = domain.validate_plan(
+        draft_result,
+        {"selected": selected, "excluded": excluded, "summary": "测试种子装配", "confidence": 0.7},
+    )
+    return store.save(domain.KIND, payload, result)
 
 
 def byok(store, **overrides):

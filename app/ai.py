@@ -1,4 +1,4 @@
-"""Four model capabilities: local rules, BYOK preview, confirmation and bounded observation."""
+"""Model-driven core packing plus four BYOK review capabilities."""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,21 @@ from typing import Any
 from app import domain, model
 from app.store import Store
 
-SYSTEM = """你是 Context Budget 的上下文装配审阅助手。你只审阅给定的上下文包，不得编造候选或工具结果。
+PACK_SYSTEM = """你是 Context Budget 的上下文装配器。你必须只输出一个 JSON 对象，不要 Markdown。
+格式：
+{"selected":["候选id"],"excluded":[{"id":"候选id","reason":"为什么舍弃"}],"summary":"装配摘要","confidence":0.0}
+硬约束：
+1. 只能使用给定候选的 id，不得编造候选、token 或工具结果。
+2. selected 中所有候选的 tokens 总和不得超过 budget。
+3. 每个候选必须恰好出现在 selected 或 excluded 之一。
+4. excluded 的每一条都必须写非空 reason。
+5. 至少选一条候选；如果所有候选的 tokens 都超过预算，不要编造或强行超预算，按失败处理并提示人提高预算。
+6. summary 要说明这版取舍如何服务当前问题，不超过 300 字。"""
+
+REVIEW_SYSTEM = """你是 Context Budget 的上下文审阅助手。只基于给定上下文包作答，不得编造候选、token 或工具结果。
+输出简洁、可核对的中文正文；指出取舍、预算风险和信息缺口。不要输出 Markdown 表格。"""
+
+OBSERVE_SYSTEM = """你是 Context Budget 的观察助手。你只能依据给定上下文包和工具结果作答，不得编造候选或工具结果。
 需要工具时只输出 JSON：{"action":"工具名","args":{},"reason":"为什么这一步取决于上一条工具结果"}。
 可用工具：list_excluded、candidate_detail、budget_policy、finish。
 最终必须调用 finish；在 finish 之前最多再调用两个工具。只输出一个 JSON 对象，不要 Markdown。"""
@@ -18,17 +32,41 @@ def _context(store: Store, record: dict[str, Any], records: list[dict[str, Any]]
     return {"record": domain.snapshot(record["result"]), "context": domain.pack_context(rows)}
 
 
+def _pack_payload(store: Store, record: dict[str, Any], budget: Any = None) -> dict[str, Any]:
+    draft_result = domain.redraft(record, budget)
+    return {
+        "capability": domain.CORE_CAPABILITY,
+        "draft": domain.snapshot(draft_result),
+        "context": domain.pack_context(store.list(kind=domain.KIND, limit=500)),
+        "rules": {
+            "budget": draft_result["budget"],
+            "candidate_count": len(draft_result["candidates"]),
+            "max_excluded_reason_chars": 200,
+        },
+    }
+
+
 def _messages(
     record: dict[str, Any],
     capability: str,
     store: Store,
     history: list[dict[str, Any]] | None = None,
     records: list[dict[str, Any]] | None = None,
+    budget: Any = None,
 ) -> list[dict[str, str]]:
-    payload = _context(store, record, records)
-    payload.update({"capability": capability, "history": history or [], "tool_specs": domain.TOOL_SPECS})
+    if capability == domain.CORE_CAPABILITY:
+        system = PACK_SYSTEM
+        payload = _pack_payload(store, record, budget)
+    elif capability == "observe":
+        system = OBSERVE_SYSTEM
+        payload = _context(store, record, records)
+        payload.update({"capability": capability, "history": history or [], "tool_specs": domain.TOOL_SPECS})
+    else:
+        system = REVIEW_SYSTEM
+        payload = _context(store, record, records)
+        payload.update({"capability": capability, "history": history or []})
     return [
-        {"role": "system", "content": SYSTEM},
+        {"role": "system", "content": system},
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
 
@@ -77,7 +115,7 @@ def _safe_preview(
         "record_id": record["id"],
         "record_version": record["version"],
         "step": step,
-        "provider": "byok" if settings["mode"] == "byok" else "local",
+        "provider": "byok",
         "base_url": settings["base_url"],
         "model": settings["model_name"],
         "key_fingerprint": settings["key_fingerprint"],
@@ -91,36 +129,20 @@ def _safe_preview(
     }
 
 
-def preview(store: Store, record: dict[str, Any], capability: str) -> dict[str, Any]:
-    if capability not in {item["key"] for item in domain.CAPABILITIES}:
-        raise ValueError("未知模型能力")
+def _preview(store: Store, record: dict[str, Any], capability: str, budget: Any = None) -> dict[str, Any]:
     snapshot = store.capture(record["id"])
     record = snapshot["record"]
     settings = snapshot["settings"]
-    if settings["mode"] == "local":
-        output = (
-            domain.local_observe(record)
-            if capability == "observe"
-            else domain.local_output(capability, record, snapshot["records"])
-        )
-        run = store.save_run(
-            record["id"],
-            capability,
-            _context(store, record, snapshot["records"]),
-            output,
-            provider="local",
-            model="local-rules",
-            latency_ms=0,
-        )
-        return {"mode": "local", "capability": capability, "run": run}
+    if settings["mode"] != "byok":
+        raise ValueError("核心装配与四项模型能力需要 BYOK 模型；本地规则只做输入校验，不产生正式上下文包或模型运行")
     if not settings["has_key"]:
-        raise ValueError("BYOK 模式尚未保存 API Key")
-    messages = _messages(record, capability, store, records=snapshot["records"])
+        raise ValueError("BYOK 模式尚未保存 API Key，无法装配；请先在模型设置中完成配置")
+    messages = _messages(record, capability, store, records=snapshot["records"], budget=budget)
     request = _request(record, snapshot["config"], messages)
     pending = store.create_pending(
         record_id=record["id"],
         capability=capability,
-        payload={"record_version": record["version"], "history": []},
+        payload={"record_version": record["version"], "history": [], "budget": budget},
         messages=messages,
         preview=_safe_preview(capability, record, settings, messages, 0),
         request=request,
@@ -129,6 +151,27 @@ def preview(store: Store, record: dict[str, Any], capability: str) -> dict[str, 
         snapshot=snapshot,
     )
     return {"mode": "byok", "capability": capability, "pending": pending}
+
+
+def create_pack(store: Store, form: dict[str, str]) -> dict[str, Any]:
+    """Create a validated draft and send the model plan preview for confirmation."""
+    draft_result = domain.draft(form)
+    settings = store.public_settings()
+    if settings["mode"] != "byok" or not settings["has_key"]:
+        raise ValueError("新建上下文包需要 BYOK 模型；本地规则只做输入校验，不产生正式上下文包")
+    payload = {key: form.get(key, "") for key in ("query", "budget_tokens", "candidates")}
+    record = store.save(domain.KIND, payload, draft_result)
+    try:
+        return _preview(store, record, domain.CORE_CAPABILITY)
+    except Exception:
+        store.delete_record(record["id"])
+        raise
+
+
+def preview(store: Store, record: dict[str, Any], capability: str, budget: Any = None) -> dict[str, Any]:
+    if capability not in {item["key"] for item in domain.CAPABILITIES} and capability != domain.CORE_CAPABILITY:
+        raise ValueError("未知模型能力")
+    return _preview(store, record, capability, budget)
 
 
 def _extract_json(text: str) -> dict[str, Any]:
@@ -179,6 +222,28 @@ def _pending_record(pending: dict[str, Any]) -> dict[str, Any]:
     return {"id": pending["record_id"], "version": int(snapshot["version"]), "result": snapshot["record"]}
 
 
+def _pack_result_builder(
+    draft_result: dict[str, Any],
+    plan: dict[str, Any],
+    config: dict[str, Any],
+    base_result: dict[str, Any],
+):
+    def build(run_id: str) -> dict[str, Any]:
+        return {
+            **base_result,
+            "model_pack": {
+                "provider": "byok",
+                "model": config["model_name"],
+                "run_id": run_id,
+                "confidence": plan["confidence"],
+                "plan": plan,
+                "plan_digest": draft_result["plan_digest"],
+            },
+        }
+
+    return build
+
+
 def confirm(store: Store, pending_id: str, record_id: str) -> dict[str, Any]:
     pending = store.claim_pending(pending_id, record_id, include_key=True)
     if pending["status"] == "pending" and pending.get("previous_pending_id"):
@@ -206,7 +271,45 @@ def confirm(store: Store, pending_id: str, record_id: str) -> dict[str, Any]:
         store.fail_pending(pending_id, token, str(exc))
         raise
 
+    if pending["capability"] == domain.CORE_CAPABILITY:
+        try:
+            if not response.content.strip():
+                raise ValueError("模型返回空装配结果")
+            plan = _extract_json(response.content)
+            record = _pending_record(pending)
+            draft_result = domain.redraft(record, (pending.get("payload") or {}).get("budget"))
+            result, clean_plan = domain.validate_plan(draft_result, plan)
+            output = {
+                "title": "模型装配方案",
+                "body": clean_plan["summary"],
+                "status": result["status"],
+                "plan": clean_plan,
+                "plan_digest": result["plan_digest"],
+                "selected": clean_plan["selected"],
+                "excluded": clean_plan["excluded"],
+            }
+            run = store.finalize_pending(
+                pending_id,
+                token,
+                record_id,
+                input_data={"request": pending["request_json"], "draft": domain.snapshot(draft_result)},
+                output=output,
+                provider="byok",
+                model=config["model_name"],
+                latency_ms=response.latency_ms,
+                input_tokens=response.input_tokens,
+                output_tokens=response.output_tokens,
+                result_builder=_pack_result_builder(draft_result, clean_plan, config, result),
+            )
+            return {"done": True, "run": run, "record_id": record_id}
+        except (ValueError, RuntimeError) as exc:
+            store.fail_pending(pending_id, token, str(exc))
+            raise
+
     if pending["capability"] != "observe":
+        if not response.content.strip():
+            store.fail_pending(pending_id, token, "模型返回空结果")
+            raise ValueError("模型返回空结果")
         output = {"title": f"{pending['capability']} 结果", "body": response.content}
         run = store.finalize_pending(
             pending_id,

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "context-budget"
-version = "0.2.1"
-description = "带预算、取舍证据、四项模型能力与逐次确认的上下文装配工作台"
+version = "0.2.2"
+description = "由模型在 token 预算内装配上下文、经硬约束校验并留下取舍证据的工作台"
 requires-python = ">=3.10"
 dependencies = ["cryptography>=42"]
 authors = [{name = "大钊"}]

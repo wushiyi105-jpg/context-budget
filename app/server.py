@@ -34,7 +34,9 @@ def _form(raw: bytes) -> dict[str, str]:
 
 
 def _redirect(location: str) -> tuple[int, dict[str, str], bytes]:
-    return HTTPStatus.SEE_OTHER, {"Location": location}, b""
+    # HTTP headers are latin-1; percent-encode non-ASCII query text before sending.
+    safe_location = urllib.parse.quote(location, safe="/:?&=#%")
+    return HTTPStatus.SEE_OTHER, {"Location": safe_location}, b""
 
 
 def _html(status: int, text: str) -> tuple[int, dict[str, str], bytes]:
@@ -65,6 +67,10 @@ def export_payload(store: Store, record: dict[str, Any]) -> dict[str, Any]:
             "result": record["result"],
         },
         "context": domain.pack_context(store.list(kind=domain.KIND, limit=500)),
+        "model_packed": bool((record["result"].get("model_pack") or {}).get("run_id")),
+        "model_pack": record["result"].get("model_pack") or {},
+        "plan_digest": record["result"].get("plan_digest", ""),
+        "candidates_digest": domain.digest(record["result"].get("candidates", [])),
         "runs": [
             {
                 "id": run["id"],
@@ -210,18 +216,23 @@ class Handler(BaseHTTPRequestHandler):
         parts = path.strip("/").split("/")
         if path == "/app/packs/create":
             try:
-                result = domain.create(form)
-            except ValueError as exc:
+                outcome = ai.create_pack(store, form)
+            except (ValueError, RuntimeError) as exc:
                 return _html(400, ui.page_new(str(exc), form))
-            item = store.save(domain.KIND, {key: form.get(key, "") for key in ("query", "budget_tokens", "candidates")}, result)
-            return _redirect(f"/app/packs/{item['id']}")
-        if len(parts) == 4 and parts[:2] == ["app", "packs"] and parts[3] in {"act", "memo"}:
+            return _redirect(f"/app/ai/pending/{outcome['pending']['id']}")
+        if len(parts) == 4 and parts[:2] == ["app", "packs"] and parts[3] == "act":
             record = _record_or_404(store, parts[2])
             try:
-                if parts[3] == "act":
-                    result = domain.act(record, form.get("action", "repack"), form)
-                    item = store.update_result(record["id"], result, record["version"])
-                    return _redirect(f"/app/packs/{item['id']}?message=" + urllib.parse.quote("已按新预算重装配"))
+                outcome = ai.preview(store, record, domain.CORE_CAPABILITY, form.get("budget_tokens"))
+            except (ValueError, RuntimeError) as exc:
+                return _html(
+                    400,
+                    ui.page_detail(record, store.list_runs(record["id"]), store.list_pending(record["id"]), str(exc)),
+                )
+            return _redirect(f"/app/ai/pending/{outcome['pending']['id']}")
+        if len(parts) == 4 and parts[:2] == ["app", "packs"] and parts[3] == "memo":
+            record = _record_or_404(store, parts[2])
+            try:
                 result = domain.save_memo(record, form)
                 item = store.update_result(record["id"], result, record["version"])
                 return _redirect(f"/app/packs/{item['id']}?message=" + urllib.parse.quote("备注已保存，记录版本已提升"))
@@ -239,8 +250,6 @@ class Handler(BaseHTTPRequestHandler):
                     400,
                     ui.page_detail(record, store.list_runs(record["id"]), store.list_pending(record["id"]), str(exc)),
                 )
-            if outcome["mode"] == "local":
-                return _redirect(f"/app/ai/runs/{outcome['run']['id']}")
             return _redirect(f"/app/ai/pending/{outcome['pending']['id']}")
         if len(parts) == 5 and parts[:2] == ["app", "ai"] and parts[2] == "pending" and parts[4] == "confirm":
             pending = store.get_pending(parts[3])
@@ -253,6 +262,11 @@ class Handler(BaseHTTPRequestHandler):
                 pending = store.get_pending(parts[3]) or pending
                 return _html(409, ui.page_pending(pending, record, str(exc)))
             if outcome["done"]:
+                if outcome.get("record_id"):
+                    return _redirect(
+                        f"/app/packs/{outcome['record_id']}?message="
+                        + urllib.parse.quote("模型装配已校验并写入正式上下文包")
+                    )
                 return _redirect(f"/app/ai/runs/{outcome['run']['id']}")
             return _redirect(f"/app/ai/pending/{outcome['pending']['id']}")
         if len(parts) == 5 and parts[:2] == ["app", "ai"] and parts[2] == "pending" and parts[4] == "recover":

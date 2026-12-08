@@ -7,7 +7,7 @@ import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app import domain, migrations, security
 
@@ -99,6 +99,10 @@ class Store:
         with self._db() as conn:
             row = conn.execute("SELECT * FROM records WHERE id=?", (rid,)).fetchone()
         return self._record(row)
+
+    def delete_record(self, rid: str) -> None:
+        with self._db() as conn:
+            conn.execute("DELETE FROM records WHERE id=?", (rid,))
 
     def list(self, kind: str | None = None, limit: int = 500) -> list[dict[str, Any]]:
         cap = max(1, min(int(limit), 500))
@@ -681,6 +685,7 @@ class Store:
         latency_ms: int = 0,
         input_tokens: int = 0,
         output_tokens: int = 0,
+        result_builder: Callable[[str], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         run_id = ""
         with self._db() as conn:
@@ -721,6 +726,16 @@ class Store:
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
             )
+            if result_builder is not None:
+                new_result = result_builder(run_id)
+                if not isinstance(new_result, dict):
+                    raise RuntimeError("模型结果构造器没有返回对象")
+                updated = conn.execute(
+                    "UPDATE records SET result=?, updated_at=?, version=version+1 WHERE id=? AND version=?",
+                    (_json(new_result), _now(), record_id, int(current["record"]["version"])),
+                )
+                if updated.rowcount != 1:
+                    raise RuntimeError("模型结果写入时记录版本已变化")
             conn.execute(
                 "UPDATE ai_pending SET status='done',claim_token='',run_id=?,finished_at=? "
                 "WHERE id=? AND status='running' AND claim_token=?",

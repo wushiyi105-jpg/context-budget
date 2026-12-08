@@ -126,7 +126,7 @@ def pct(value: Any) -> str:
 
 def status_chip(result: dict[str, Any]) -> str:
     status = str(result.get("status", "packed"))
-    cls = "warn" if status == "needs_tuning" else "ok"
+    cls = "warn" if status in {"needs_tuning", "awaiting_model"} else "ok"
     return f'<span class="chip {cls}">{e(domain.STATUS_LABEL.get(status, status))}</span>'
 
 
@@ -141,7 +141,7 @@ def layout(title: str, body: str, *, active: str = "") -> str:
 <a class="brand" href="/"><span class="brand-mark">◫</span><span>{domain.TITLE}</span></a>
 <nav aria-label="主导航">{links}</nav>
 </div></header><main class="wrap">{body}</main>
-<footer><div class="wrap">Context Budget {domain.VERSION} · 本地规则零外发 · BYOK 逐次确认 · 不保存真实客户数据</div></footer>
+<footer><div class="wrap">Context Budget {domain.VERSION} · 模型在预算内装配 · BYOK 逐次确认 · 不保存真实客户数据</div></footer>
 </body></html>"""
 
 
@@ -150,9 +150,9 @@ def page_landing(context: dict[str, Any]) -> str:
 <section class="hero"><div>
 <div class="eyebrow">Context engineering workbench</div>
 <h1>把上下文装进预算，<br>把取舍留下证据。</h1>
-<p class="lead">{e(domain.TAGLINE)} 先按优先级和 token 密度装配，再用判断、解释、生成与观察四项能力复核；BYOK 请求在发送前逐次预览确认。</p>
+<p class="lead">{e(domain.TAGLINE)} 新建与重装配都必须由 BYOK 模型在预算内给出候选取舍计划，程序校验候选集合、tokens 与舍弃理由后写入正式包；判断、解释、生成、观察再走同一套确认与审计。</p>
 <div class="actions"><a class="btn" href="/app/packs/new">新建上下文包</a><a class="btn ghost" href="/app">进入工作台</a></div>
-<div class="pill-row"><span class="chip ok">本地规则零外发</span><span class="chip">服务端加密 Key</span><span class="chip">可恢复确认</span><span class="chip">版本化迁移</span></div>
+<div class="pill-row"><span class="chip ok">模型计划写入正式包</span><span class="chip">服务端加密 Key</span><span class="chip">可恢复确认</span><span class="chip">版本化迁移</span></div>
 </div><aside class="hero-card">
 <div class="metric"><span>上下文包</span><b>{context['total']}</b></div>
 <div class="metric"><span>平均预算利用率</span><b>{pct(context['average_utilization'])}</b></div>
@@ -160,8 +160,8 @@ def page_landing(context: dict[str, Any]) -> str:
 <div class="metric"><span>外发策略</span><b class="small">预览后确认</b></div>
 </aside></section>
 <section class="grid g4">
-<div class="card"><h3>1 · 装配</h3><p class="muted small">输入候选、优先级、tokens 与预算，得到入选和舍弃清单。</p></div>
-<div class="card"><h3>2 · 判断</h3><p class="muted small">检查超预算、高优先级遗漏和低密度候选。</p></div>
+<div class="card"><h3>1 · 模型装配</h3><p class="muted small">模型在预算内选择候选、写舍弃理由；程序校验后才形成正式包。</p></div>
+<div class="card"><h3>2 · 判断</h3><p class="muted small">模型检查超预算、高优先级遗漏和低密度候选。</p></div>
 <div class="card"><h3>3 · 解释 / 生成</h3><p class="muted small">逐条解释依据，生成下一版可编辑方案。</p></div>
 <div class="card"><h3>4 · 观察</h3><p class="muted small">按真实工具结果分支，不靠预排脚本假装检查。</p></div>
 </section>"""
@@ -194,7 +194,7 @@ def page_workbench(context: dict[str, Any], runs: list[dict[str, Any]], pending:
 <div class="kpi"><span class="small muted">待确认</span><b>{len(pending)}</b></div>
 </section>
 <div class="split" style="margin-top:22px"><section class="card"><div class="section-head" style="margin-top:0"><h2>最近的包</h2><a href="/app/packs">全部</a></div>{recent}</section>
-<aside class="card"><h2>下一步</h2><p class="small muted">先打开一个有舍弃项的包，运行“判断”；如需外发，再在模型设置里切到 BYOK 并逐次确认。</p>
+<aside class="card"><h2>下一步</h2><p class="small muted">新建包时先配置 BYOK；输入候选后由模型装配，确认单通过后正式结果才写入。要调整预算，从详情页发起“模型重装配”，不要直接改正式结果。</p>
 <div class="actions"><a class="btn ghost small" href="/app/packs">浏览列表</a><a class="btn quiet small" href="/app/settings/ai">模型设置</a></div></aside></div>
 <section class="card" style="margin-top:22px"><div class="section-head" style="margin-top:0"><h2>最近 AI 运行</h2><a href="/app/ai">全部记录</a></div>
 <div class="table-wrap"><table><thead><tr><th>能力</th><th>提供方</th><th>模型</th><th>时间</th></tr></thead><tbody>{run_rows}</tbody></table></div></section>"""
@@ -224,15 +224,15 @@ def page_new(error: str = "", form: dict[str, str] | None = None) -> str:
     form = form or {}
     err = f'<div class="notice bad" role="alert">{e(error)}</div>' if error else ""
     body = f"""
-<div class="section-head"><div><div class="eyebrow">New pack</div><h1>新建上下文包</h1><p class="muted">每行一个候选，格式固定；重复 ID 会被拒绝。</p></div></div>
+<div class="section-head"><div><div class="eyebrow">New pack</div><h1>新建上下文包</h1><p class="muted">每行一个候选，格式固定；先由模型给出取舍计划，再由程序校验预算与候选集合。</p></div></div>
 {err}<form class="split" method="post" action="/app/packs/create">
 <section class="card"><label for="query">当前问题</label><input id="query" name="query" maxlength="120" required value="{e(form.get('query',''))}" placeholder="总结本周客户投诉">
 <label for="budget_tokens">预算 tokens</label><input id="budget_tokens" name="budget_tokens" type="number" min="1" max="1000000" required value="{e(form.get('budget_tokens','80'))}">
 <label for="candidates">候选</label><textarea id="candidates" name="candidates" required placeholder="c1 | 投诉集中在退款 | 5 | 40&#10;c2 | 物流延迟 | 3 | 30">{e(form.get('candidates',''))}</textarea>
-<div class="hint">id | 文本 | 优先级 1-5 | tokens。先按优先级、再按优先级/token 密度排序。</div>
-<div class="actions" style="margin-top:18px"><button class="btn" type="submit">装配并打开</button><a class="btn quiet" href="/app/packs">取消</a></div></section>
-<aside class="card"><h3>会被记录什么</h3><ul class="small muted"><li>入选与舍弃、原因、预算利用率</li><li>记录版本与更新时间</li><li>四项 AI 能力运行与工具步骤</li><li>BYOK 确认单与配置代际</li></ul>
-<div class="notice">不会自动调用模型。BYOK 请求必须先预览再逐次确认。</div></aside></form>"""
+<div class="hint">id | 文本 | 优先级 1-5 | tokens。模型选出的 tokens 总和不得超过预算，且每个候选都必须有入选或舍弃结论。</div>
+<div class="actions" style="margin-top:18px"><button class="btn" type="submit">预览并发送模型装配</button><a class="btn quiet" href="/app/packs">取消</a></div></section>
+<aside class="card"><h3>核心路径</h3><ul class="small muted"><li>本地规则只校验 id、优先级、tokens 和预算</li><li>模型给出 selected / excluded 与理由</li><li>程序拒绝超预算、遗漏候选或编造 id</li><li>用户确认发送后才写入正式包</li><li>正式包绑定模型、运行、计划摘要与版本</li></ul>
+<div class="notice">新建包需要 BYOK 模型；local 模式会明确失败，不会用规则假装装配完成。</div></aside></form>"""
     return layout("新建上下文包", body, active="/app/packs/new")
 
 
@@ -267,21 +267,33 @@ def page_detail(record: dict[str, Any], runs: list[dict[str, Any]], pendings: li
         for cap in domain.CAPABILITIES
     )
     msg = f'<div class="notice good" role="status">{e(message)}</div>' if message else ""
+    pack = result.get("model_pack") or {}
+    if pack:
+        model_block = f"""<section class="card" style="margin-top:18px"><div class="section-head" style="margin-top:0"><h2>正式模型装配</h2><span class="chip ok">{e(pack.get("provider"))} / {e(pack.get("model"))}</span></div>
+<table><tbody><tr><th>运行</th><td><a href="/app/ai/runs/{e(pack.get("run_id"))}">{e(pack.get("run_id"))}</a></td></tr>
+<tr><th>置信度</th><td>{e(pack.get("confidence"))}</td></tr><tr><th>计划摘要</th><td class="mono tiny">{e(pack.get("plan_digest"))}</td></tr>
+<tr><th>模型取舍</th><td>{len(pack.get("plan", {}).get("selected", []))} 条入选 / {len(pack.get("plan", {}).get("excluded", []))} 条舍弃</td></tr></tbody></table>
+<p class="small muted">{e(pack.get("plan", {}).get("summary"))}</p></section>"""
+    elif result.get("status") == "awaiting_model":
+        model_block = '<div class="notice bad">这是等待模型装配的草稿。正式上下文包尚未产生；请确认待处理请求，或重新发起模型装配。</div>'
+    else:
+        model_block = '<div class="notice">该记录没有模型装配元数据（旧版本数据）；如需正式重装配，请走“模型重装配”并确认发送。</div>'
     body = f"""
 <div class="section-head"><div><div class="eyebrow">Pack detail</div><h1>{e(result.get("query"))}</h1>
 <div class="pill-row">{status_chip(result)}<span class="chip mono">{e(record["id"])} · v{record["version"]}</span><span class="chip">更新 {e(record["updated_at"])}</span></div>
 <p class="muted">预算 {e(result.get("budget"))} tokens · 已用 {e(result.get("used"))} · 剩余 {e(result.get("remaining"))} · 利用率 {pct(result.get("utilization"))}</p></div>
 <div class="actions"><a class="btn quiet small" href="/app/packs/{e(record["id"])}/export">导出 JSON</a><a class="btn ghost small" href="/app/packs">返回列表</a></div></div>
-{msg}<div class="meter" aria-label="预算利用率"><span style="width:{min(100, max(0, float(result.get('utilization',0))*100)):.1f}%"></span></div>
+{msg}{model_block}<div class="meter" aria-label="预算利用率"><span style="width:{min(100, max(0, float(result.get('utilization',0))*100)):.1f}%"></span></div>
 <div class="pill-row" style="margin-top:12px">{checks}</div>
 {pending_rows}
-<section class="card" style="margin-top:18px"><div class="section-head" style="margin-top:0"><h2>四项能力</h2><span class="small muted">本地模式零外发；BYOK 先预览再确认</span></div>
+<section class="card" style="margin-top:18px"><div class="section-head" style="margin-top:0"><h2>四项复核</h2><span class="small muted">四项能力均由 BYOK 模型执行；local 不会产生正式运行</span></div>
 <div class="actions">{capabilities}</div>
 <div class="notice">“观察”会按工具实际结果分支：先看舍弃项，有则读取首个候选，再核对规则并收口；没有舍弃则直接收口。</div></section>
 <div class="split" style="margin-top:18px">{_candidate_table("入选上下文", result.get("selected", []))}
-<aside class="card"><h2>重装配</h2><form method="post" action="/app/packs/{e(record["id"])}/act">
+<aside class="card"><h2>模型重装配</h2><form method="post" action="/app/packs/{e(record["id"])}/act">
 <label for="budget_tokens">新预算</label><input id="budget_tokens" name="budget_tokens" type="number" min="1" max="1000000" value="{e(result.get("budget"))}">
-<button class="btn" type="submit" style="margin-top:12px">按新预算重装配</button></form>
+<button class="btn" type="submit" style="margin-top:12px">预览并重装配</button></form>
+<p class="tiny muted">提交只生成确认单，不直接改正式包；模型输出通过预算和候选校验后才写入。</p>
 <h3 style="margin-top:22px">备注</h3><form method="post" action="/app/packs/{e(record["id"])}/memo">
 <textarea name="memo" maxlength="500" style="min-height:90px">{e(result.get("memo", ""))}</textarea><button class="btn quiet small" type="submit" style="margin-top:10px">保存备注</button></form>
 <p class="tiny muted">保存会提升记录版本；之前的确认单随即失效。</p></aside></div>
@@ -297,7 +309,7 @@ def page_ai(runs: list[dict[str, Any]]) -> str:
         f'<td>{e(run["provider"])}</td><td>{e(run["model"])}</td><td>{e(run["input_tokens"])} / {e(run["output_tokens"])}</td><td>{e(run["latency_ms"])} ms</td><td class="small muted">{e(run["created_at"])}</td></tr>'
         for run in runs
     ) or '<tr><td colspan="7" class="empty">还没有 AI 运行</td></tr>'
-    body = f"""<div class="section-head"><div><div class="eyebrow">Audit trail</div><h1>AI 记录</h1><p class="muted">本地与 BYOK 运行都在这里；确认前的请求在待确认页。</p></div></div>
+    body = f"""<div class="section-head"><div><div class="eyebrow">Audit trail</div><h1>AI 记录</h1><p class="muted">所有运行都来自 BYOK 模型；local 只做输入校验，不产生 AI 运行。确认前的请求在待确认页。</p></div></div>
 <div class="card"><div class="table-wrap"><table><thead><tr><th>能力</th><th>上下文包</th><th>提供方</th><th>模型</th><th>输入 / 输出 tokens</th><th>延迟</th><th>时间</th></tr></thead><tbody>{rows}</tbody></table></div></div>"""
     return layout("AI 记录", body, active="/app/ai")
 
@@ -362,9 +374,9 @@ def page_settings(settings: dict[str, Any], message: str = "", error: str = "") 
     selected_local = "selected" if settings["mode"] == "local" else ""
     selected_byok = "selected" if settings["mode"] == "byok" else ""
     body = f"""<div class="section-head"><div><div class="eyebrow">Model settings</div><h1>模型设置</h1>
-<p class="muted">本地模式不联网；BYOK 使用你自己的 OpenAI 兼容端点，Key 只在服务端加密保存。</p></div></div>{msg}{err}
+<p class="muted">本地模式只校验输入、不联网；核心装配与四项复核都必须使用 BYOK OpenAI 兼容端点，Key 只在服务端加密保存。</p></div></div>{msg}{err}
 <form method="post" action="/app/settings/ai" class="split"><section class="card">
-<label for="mode">模式</label><select id="mode" name="mode"><option value="local" {selected_local}>本地规则（零外发）</option><option value="byok" {selected_byok}>BYOK（逐次确认）</option></select>
+<label for="mode">模式</label><select id="mode" name="mode"><option value="local" {selected_local}>本地规则（只做输入校验，核心装配不可用）</option><option value="byok" {selected_byok}>BYOK（核心装配与复核，逐次确认）</option></select>
 <label for="base_url">OpenAI 兼容端点</label><input id="base_url" name="base_url" value="{e(settings["base_url"])}" placeholder="https://api.openai.com/v1">
 <div class="hint">只允许 http/https；服务端会拒绝重定向，避免 Key 被带到别的地址。</div>
 <label for="model_name">模型名</label><input id="model_name" name="model_name" value="{e(settings["model_name"])}">
@@ -384,8 +396,8 @@ def page_settings(settings: dict[str, Any], message: str = "", error: str = "") 
 
 def page_help() -> str:
     body = """<div class="section-head"><div><div class="eyebrow">Help</div><h1>使用说明</h1><p class="muted">从装配到复核，再到有证据的外发确认。</p></div></div>
-<div class="grid g2"><section class="card"><h2>标准流程</h2><ol><li>新建上下文包，输入候选与预算。</li><li>检查入选 / 舍弃与预算利用率。</li><li>运行判断、解释、生成；观察会调用真实工具。</li><li>需要 BYOK 时，在设置中保存端点与 Key。</li><li>每次外发都在待确认页核对消息、Key 指纹与记录版本。</li><li>从详情页导出 JSON，作为review证据。</li></ol></section>
-<section class="card"><h2>边界</h2><ul><li>不自动重发结果未知的模型请求。</li><li>确认绑定记录版本、整个上下文集合摘要、配置代际与发送内容摘要。</li><li>导出不包含 API Key。</li><li>本地规则只解释输入，不把候选发到网络。</li></ul></section></div>
+<div class="grid g2"><section class="card"><h2>标准流程</h2><ol><li>在模型设置中切到 BYOK，保存端点、模型和 Key。</li><li>新建上下文包，输入候选与预算；本地只校验输入。</li><li>预览模型装配请求并确认；程序检查预算、候选集合与舍弃理由。</li><li>通过后正式包写入入选 / 舍弃、模型运行与计划摘要。</li><li>运行判断、解释、生成；观察会调用真实工具。</li><li>需要调整预算时重新装配，不直接改正式结果。</li><li>从详情页导出 JSON，作为 review 证据。</li></ol></section>
+<section class="card"><h2>边界</h2><ul><li>不自动重发结果未知的模型请求。</li><li>确认绑定记录版本、整个上下文集合摘要、配置代际与发送内容摘要。</li><li>导出不包含 API Key。</li><li>本地规则不做完整核心装配，也不写正式 AI 运行。</li></ul></section></div>
 <section class="card" style="margin-top:18px"><h2>键盘与移动</h2><p class="small muted">Tab 可到达导航、表单、确认按钮；焦点有 3px 可见轮廓。页面在 1280、768、390、360 宽度下不产生水平滚动。</p>
 <div class="flow"><span>新建</span><span>→</span><span>装配</span><span>→</span><span>判断</span><span>→</span><span>预览</span><span>→</span><span>确认</span><span>→</span><span>导出</span></div></section>"""
     return layout("帮助", body, active="/help")

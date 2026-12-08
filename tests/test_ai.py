@@ -12,7 +12,19 @@ from app.store import Store
 
 def make_pack(store, budget="80", candidates="c1 | 退款 | 5 | 40\nc2 | 广告 | 1 | 50"):
     payload = {"query": "总结投诉", "budget_tokens": budget, "candidates": candidates}
-    return store.save(domain.KIND, payload, domain.create(payload))
+    draft_result = domain.draft(payload)
+    draft_result["_test"] = True
+    rows = draft_result["candidates"]
+    selected, excluded, used = [], [], 0
+    for row in rows:
+        if used + int(row["tokens"]) <= int(budget):
+            selected.append(row["id"])
+            used += int(row["tokens"])
+        else:
+            excluded.append({"id": row["id"], "reason": "超出预算"})
+    plan = {"selected": selected, "excluded": excluded, "summary": "测试种子装配", "confidence": 0.7}
+    result, _ = domain.validate_plan(draft_result, plan)
+    return store.save(domain.KIND, payload, result)
 
 
 def byok(store, **overrides):
@@ -28,15 +40,96 @@ def byok(store, **overrides):
     return store.save_settings(values, api_key=overrides.pop("api_key", "sk-test-secret"))
 
 
-def test_local_preview_persists_all_four_capabilities(tmp_path):
+def test_local_preview_refuses_all_capabilities_and_writes_no_run(tmp_path):
     store = Store(tmp_path / "app.db")
     record = make_pack(store)
-    for capability in ("judge", "explain", "generate", "observe"):
-        outcome = ai.preview(store, record, capability)
-        assert outcome["mode"] == "local"
-        assert outcome["run"]["provider"] == "local"
-        assert outcome["run"]["record_id"] == record["id"]
-    assert len(store.list_runs(record["id"])) == 4
+    for capability in ("judge", "explain", "generate", "observe", domain.CORE_CAPABILITY):
+        with pytest.raises(ValueError, match="BYOK"):
+            ai.preview(store, record, capability)
+    assert store.list_runs(record["id"]) == []
+
+
+def test_create_pack_in_local_creates_no_record(tmp_path):
+    store = Store(tmp_path / "app.db")
+    with pytest.raises(ValueError, match="BYOK"):
+        ai.create_pack(
+            store,
+            {"query": "总结投诉", "budget_tokens": "80", "candidates": "c1 | 退款 | 5 | 40\nc2 | 广告 | 1 | 50"},
+        )
+    assert store.list(domain.KIND) == []
+    assert store.remote_attempts_today() == 0
+
+
+def test_create_pack_confirms_model_plan_into_official_record(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.db")
+    byok(store)
+    plan = {
+        "selected": ["c1"],
+        "excluded": [{"id": "c2", "reason": "广告与当前投诉无关"}],
+        "summary": "只保留退款事实。",
+        "confidence": 0.9,
+    }
+    monkeypatch.setattr(ai.model, "complete", lambda **kwargs: ModelResult(json.dumps(plan), 8, 4, 10))
+    outcome = ai.create_pack(
+        store,
+        {"query": "总结投诉", "budget_tokens": "80", "candidates": "c1 | 退款 | 5 | 40\nc2 | 广告 | 1 | 50"},
+    )
+    pending = outcome["pending"]
+    record = store.list(domain.KIND)[0]
+    assert record["result"]["status"] == "awaiting_model"
+    final = ai.confirm(store, pending["id"], record["id"])
+    assert final["done"] is True
+    updated = store.get(record["id"])
+    assert updated["result"]["status"] == "packed"
+    assert [item["id"] for item in updated["result"]["selected"]] == ["c1"]
+    assert updated["result"]["excluded"][0]["reason"] == "广告与当前投诉无关"
+    assert updated["result"]["model_pack"]["run_id"] == final["run"]["id"]
+    assert updated["result"]["model_pack"]["plan_digest"] == updated["result"]["plan_digest"]
+    assert store.list_runs(record["id"])[0]["capability"] == domain.CORE_CAPABILITY
+    assert store.remote_attempts_today() == 1
+
+
+def test_invalid_pack_plan_keeps_draft_and_writes_no_run(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.db")
+    byok(store)
+    bad = {
+        "selected": ["c1", "c2"],
+        "excluded": [],
+        "summary": "超预算",
+        "confidence": 0.6,
+    }
+    monkeypatch.setattr(ai.model, "complete", lambda **kwargs: ModelResult(json.dumps(bad), 8, 4, 10))
+    outcome = ai.create_pack(
+        store,
+        {"query": "总结投诉", "budget_tokens": "80", "candidates": "c1 | 退款 | 5 | 40\nc2 | 广告 | 1 | 50"},
+    )
+    record = store.list(domain.KIND)[0]
+    with pytest.raises(ValueError, match="超过预算"):
+        ai.confirm(store, outcome["pending"]["id"], record["id"])
+    assert store.get(record["id"])["result"]["status"] == "awaiting_model"
+    assert store.list_runs(record["id"]) == []
+    assert store.get_pending(outcome["pending"]["id"])["status"] == "error"
+
+
+def test_repack_preview_does_not_change_official_record_until_confirm(tmp_path, monkeypatch):
+    store = Store(tmp_path / "app.db")
+    record = make_pack(store)
+    byok(store)
+    pending = ai.preview(store, record, domain.CORE_CAPABILITY, "40")["pending"]
+    assert store.get(record["id"])["result"]["status"] == "packed"
+    plan = {
+        "selected": ["c1"],
+        "excluded": [{"id": "c2", "reason": "新预算较小"}],
+        "summary": "缩到 40 tokens。",
+        "confidence": 0.8,
+    }
+    monkeypatch.setattr(ai.model, "complete", lambda **kwargs: ModelResult(json.dumps(plan), 5, 2, 3))
+    final = ai.confirm(store, pending["id"], record["id"])
+    assert final["done"] is True
+    updated = store.get(record["id"])
+    assert updated["result"]["budget"] == 40
+    assert updated["result"]["used"] == 40
+    assert updated["result"]["status"] == "packed"
 
 
 def test_byok_preview_freezes_complete_target_and_hides_key(tmp_path, monkeypatch):

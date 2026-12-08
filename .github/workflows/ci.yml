@@ -82,7 +82,7 @@ jobs:
           import json
           from pathlib import Path
           m = json.loads(Path("ui-evidence/manifest.json").read_text(encoding="utf-8"))
-          assert m["version"] == "0.2.1"
+          assert m["version"] == "0.2.2"
           assert m["horizontal_overflow"] is False
           assert m["real_model_sent"] is False
           assert m["synthetic_model_calls"] > 0
@@ -91,9 +91,18 @@ jobs:
           assert m["drift_blocked"]["model_calls_after"] == m["drift_blocked"]["model_calls_before"]
           assert m["drift_blocked"]["pending_status"] == "error"
           assert all(item["path"] == "/v1/chat/completions" for item in m["synthetic_http_targets"]), m["synthetic_http_targets"]
+          assert m["local_refused"]["status"] == 400
+          assert m["local_refused"]["records_before"] == m["local_refused"]["records_after"]
+          assert m["local_refused"]["runs_before"] == m["local_refused"]["runs_after"]
+          assert m["local_refused"]["message_present"] is True
+          assert m["pack_core"]["initial_selected"] == ["c1", "c2"]
+          assert m["pack_core"]["repack_selected"] == ["c1"]
+          assert m["pack_core"]["repack_budget"] == 40
+          assert m["pack_core"]["dirty_selected"] == ["c1"]
           tools = m["observe_branches"]["excluded"]["tools"]
           assert tools == ["list_excluded", "candidate_detail", "budget_policy", "finish"], tools
-          assert len(m["files"]) >= 21
+          assert m["observe_branches"]["clean"]["tools"] == ["list_excluded", "budget_policy", "finish"]
+          assert len(m["files"]) >= 27
           print("evidence ok", len(m["files"]), m["synthetic_model_calls"])
           PY
       - name: Upload UI evidence

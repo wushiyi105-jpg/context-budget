@@ -2,39 +2,86 @@ import pytest
 
 from app import domain
 
-CANDIDATES = (
-    "c1 | 投诉集中在退款 | 5 | 40\n"
-    "c2 | 物流延迟 | 3 | 30\n"
-    "c3 | 无关广告 | 1 | 50"
-)
+CANDIDATES = "c1 | 投诉集中在退款 | 5 | 40\nc2 | 物流延迟 | 3 | 30\nc3 | 无关广告 | 1 | 50"
 
 
 def make(**overrides):
     payload = {"query": "总结投诉", "budget_tokens": "80", "candidates": CANDIDATES}
     payload.update(overrides)
-    return domain.create(payload)
+    return domain.draft(payload)
 
 
-def test_pack_selects_high_priority_and_records_exclusions():
+def plan(selected=None, excluded=None, **overrides):
+    value = {
+        "selected": ["c1", "c2"] if selected is None else selected,
+        "excluded": [{"id": "c3", "reason": "低优先级且超出剩余预算"}] if excluded is None else excluded,
+        "summary": "优先保留退款与物流事实。",
+        "confidence": 0.8,
+    }
+    value.update(overrides)
+    return value
+
+
+def test_draft_waits_for_model_and_records_candidates():
     result = make()
+    assert result["status"] == "awaiting_model"
+    assert result["selected"] == [] and result["excluded"] == []
+    assert result["used"] == 0
+    assert [item["id"] for item in result["candidates"]] == ["c1", "c2", "c3"]
+    assert result["candidates"][0]["density"] == 0.125
+    assert result["model_pack"] == {}
+    assert any(not check["ok"] for check in result["checks"])
+
+
+def test_model_plan_is_validated_and_becomes_official_result():
+    draft = make()
+    result, clean = domain.validate_plan(draft, plan())
     assert result["status"] == "packed"
     assert result["used"] == 70
     assert [item["id"] for item in result["selected"]] == ["c1", "c2"]
     assert [item["id"] for item in result["excluded"]] == ["c3"]
-    assert result["excluded"][0]["reason"] == "超出预算"
+    assert result["excluded"][0]["reason"] == "低优先级且超出剩余预算"
     assert result["utilization"] == 0.875
     assert all(check["ok"] for check in result["checks"])
+    assert clean["selected"] == ["c1", "c2"]
+    assert clean["excluded"][0]["id"] == "c3"
+    assert result["plan_digest"] == domain.digest(clean)
 
 
-def test_priority_then_density_is_deterministic():
-    result = domain.create(
-        {
-            "query": "排序",
-            "budget_tokens": "50",
-            "candidates": "a | 短 | 5 | 10\nb | 长 | 5 | 40\nc | 低 | 3 | 5",
-        }
-    )
-    assert [item["id"] for item in result["selected"]] == ["a", "b"]
+def test_over_budget_plan_is_rejected():
+    draft = make()
+    with pytest.raises(ValueError, match="超过预算"):
+        domain.validate_plan(
+            draft,
+            plan(selected=["c1", "c3"], excluded=[{"id": "c2", "reason": "放不下"}]),
+        )
+
+
+def test_plan_must_cover_every_non_selected_candidate():
+    draft = make()
+    with pytest.raises(ValueError, match="没有为这些候选给出取舍"):
+        domain.validate_plan(draft, plan(selected=["c1"], excluded=[{"id": "c3", "reason": "低优先级"}]))
+
+
+def test_plan_rejects_unknown_duplicate_empty_reason_and_no_selection():
+    draft = make()
+    with pytest.raises(ValueError, match="不存在"):
+        domain.validate_plan(draft, plan(selected=["missing"], excluded=[]))
+    with pytest.raises(ValueError, match="重复"):
+        domain.validate_plan(
+            draft,
+            plan(selected=["c1", "c1"], excluded=[{"id": "c2", "reason": "x"}, {"id": "c3", "reason": "y"}]),
+        )
+    with pytest.raises(ValueError, match="舍弃理由"):
+        domain.validate_plan(
+            draft,
+            plan(selected=["c1", "c2"], excluded=[{"id": "c3", "reason": " "}]),
+        )
+    with pytest.raises(ValueError, match="至少需要选择"):
+        domain.validate_plan(
+            draft,
+            plan(selected=[], excluded=[{"id": rid, "reason": "放不下"} for rid in ("c1", "c2", "c3")]),
+        )
 
 
 @pytest.mark.parametrize(
@@ -49,25 +96,23 @@ def test_priority_then_density_is_deterministic():
 )
 def test_invalid_candidates_are_rejected(raw, message):
     with pytest.raises(ValueError, match=message):
-        domain.create({"query": "x", "budget_tokens": "10", "candidates": raw})
+        domain.draft({"query": "x", "budget_tokens": "10", "candidates": raw})
 
 
 def test_empty_candidates_and_bad_budget_rejected():
     with pytest.raises(ValueError):
-        domain.create({"query": "x", "budget_tokens": "10", "candidates": " "})
+        domain.draft({"query": "x", "budget_tokens": "10", "candidates": " "})
     with pytest.raises(ValueError):
-        domain.create({"query": "x", "budget_tokens": "0", "candidates": CANDIDATES})
+        domain.draft({"query": "x", "budget_tokens": "0", "candidates": CANDIDATES})
 
 
-def test_repack_preserves_candidates_and_versions_semantics():
-    created = make()
-    record = {"id": "abc123", "result": created}
-    repacked = domain.act(record, "repack", {"budget_tokens": "40"})
-    assert repacked["status"] == "repacked"
-    assert repacked["used"] == 40
-    assert [item["id"] for item in repacked["selected"]] == ["c1"]
-    assert {item["id"] for item in repacked["excluded"]} == {"c2", "c3"}
-    assert len(repacked["selected"]) + len(repacked["excluded"]) == 3
+def test_redraft_preserves_candidates_and_requires_new_model_plan():
+    created, _ = domain.validate_plan(make(), plan())
+    record = {"id": "abc123", "payload": {"query": "总结投诉", "budget_tokens": "80", "candidates": CANDIDATES}, "result": created}
+    redrafted = domain.redraft(record, "40")
+    assert redrafted["status"] == "awaiting_model"
+    assert redrafted["budget"] == 40
+    assert [item["id"] for item in redrafted["candidates"]] == ["c1", "c2", "c3"]
 
 
 def test_memo_is_bounded():
@@ -75,40 +120,6 @@ def test_memo_is_bounded():
     assert domain.save_memo(record, {"memo": "  保留  "})["memo"] == "保留"
     with pytest.raises(ValueError, match="500"):
         domain.save_memo(record, {"memo": "x" * 501})
-
-
-def test_local_capabilities_use_real_pack():
-    record = {"id": "abc123", "created_at": "2026-12-07T00:00:00+00:00", "result": make()}
-    judge = domain.local_output("judge", record, [record])
-    assert judge["verdict"] == "usable"
-    explain = domain.local_output("explain", record, [record])
-    assert "c1" in explain["body"] and "c3" in explain["body"]
-    high = domain.create(
-        {
-            "query": "高优先级舍弃",
-            "budget_tokens": "40",
-            "candidates": "a | 必留 | 5 | 40\nb | 高优先级但超预算 | 4 | 20",
-        }
-    )
-    generated = domain.local_output("generate", {"id": "def456", "result": high}, [record])
-    assert generated["editable"] is True
-    assert "提高预算" in generated["body"]
-
-
-def test_local_observe_branches_on_tool_results():
-    record = {"id": "abc123", "result": make()}
-    dirty = domain.local_observe(record)
-    assert dirty["branch"] == "excluded"
-    assert [step["tool"] for step in dirty["steps"]] == [
-        "list_excluded",
-        "candidate_detail",
-        "budget_policy",
-        "finish",
-    ]
-    clean = domain.create({"query": "干净", "budget_tokens": "100", "candidates": "a | 短 | 5 | 10"})
-    observed = domain.local_observe({"id": "def456", "result": clean})
-    assert observed["branch"] == "clean"
-    assert [step["tool"] for step in observed["steps"]] == ["list_excluded", "budget_policy", "finish"]
 
 
 def test_unknown_tool_and_bad_candidate_detail_are_rejected():
@@ -119,7 +130,7 @@ def test_unknown_tool_and_bad_candidate_detail_are_rejected():
         domain.run_tool(record, "candidate_detail", {"id": "missing"})
 
 
-def test_demo_is_end_to_end():
+def test_demo_requires_a_model():
     demo = domain.demo()
-    assert demo["created"]["used"] == 70
-    assert demo["action"]["budget"] == 60
+    assert demo["draft"]["status"] == "awaiting_model"
+    assert "BYOK" in demo["model_required"]
