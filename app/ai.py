@@ -237,7 +237,7 @@ def _pack_result_builder(
                 "run_id": run_id,
                 "confidence": plan["confidence"],
                 "plan": plan,
-                "plan_digest": draft_result["plan_digest"],
+                "plan_digest": base_result["plan_digest"],
             },
         }
 
